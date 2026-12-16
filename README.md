@@ -4,11 +4,12 @@
 
 ![OwlSight 使用预览](assets/preview.webp)
 
-[下载 v0.2.2](https://github.com/7Zander/OwlSight/releases/tag/v0.2.2) · [问题反馈](https://github.com/7Zander/OwlSight/issues)
+[下载 v0.2.3](https://github.com/7Zander/OwlSight/releases/tag/v0.2.3) · [问题反馈](https://github.com/7Zander/OwlSight/issues)
 
 ## 功能
 
 - EXR 单帧与序列浏览、循环播放、逐帧和拖动定位。
+- 浏览大型多图层 EXR 时，按需读取选中的图层和通道。
 - 图层与 RGBA 分量切换、静态通道网格、缩放和平移。
 - 多档预览分辨率、自动或手动缓存。
 - sRGB、Raw、范围映射、曝光及 OCIO 显示变换。
@@ -16,7 +17,7 @@
 
 ## 使用
 
-下载并运行 `OwlSight-0.2.2-Setup-x64.exe`。默认安装到 `%LocalAppData%/Programs/OwlSight`，也可自定义目录。安装时可勾选 EXR 默认打开方式，并在 Windows 设置中完成确认。
+运行 `OwlSight-0.2.3-Setup-x64.exe`。默认安装到 `%LocalAppData%/Programs/OwlSight`，也可自定义目录。安装时可勾选 EXR 默认打开方式，并在 Windows 设置中完成确认。
 
 打开 EXR 或将文件拖入窗口；右键菜单提供通道、色彩和缓存设置。
 
@@ -42,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File app/scripts/prepare-installer-tools.ps1
 powershell -ExecutionPolicy Bypass -File app/scripts/package-native.ps1
 ```
 
-脚本准备固定版本依赖并核对归档摘要。构建产物位于 `build/`，程序包位于 `dist/v0.2.2/build-0039/`。
+脚本准备固定版本依赖并核对归档摘要。构建产物位于 `build/`，程序包位于 `dist/v0.2.3/build-0040/`。
 
 ## 许可
 

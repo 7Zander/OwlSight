@@ -15,6 +15,7 @@ using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t MiB = 1024u * 1024u;
 constexpr std::size_t PlaneLimit = 96u * MiB;
+constexpr std::size_t PreviewLimit = 512u * MiB;
 double elapsed(Clock::time_point start);
 Json processSample();
 void writeFrame(const Json& metadata, const void* pixels = nullptr, std::size_t bytes = 0);
@@ -23,6 +24,7 @@ struct Part {
     Json metadata;
     std::vector<std::string> channels;
     std::vector<int> types;
+    std::size_t chunkBytes = 0;
     int width = 0, height = 0;
 };
 struct Header {

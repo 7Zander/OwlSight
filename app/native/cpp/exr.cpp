@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "preview.hpp"
 #include <ImfChannelList.h>
+#include <ImfCompression.h>
 #include <ImfFrameBuffer.h>
 #include <ImfHeader.h>
 #include <ImfInputPart.h>
@@ -8,12 +9,16 @@
 #include <ImfPartType.h>
 #include <ImfThreading.h>
 #include <ImfTiledInputPart.h>
+#include <ImfTileDescription.h>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <thread>
 #include <filesystem>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace owl {
 namespace exr = OPENEXR_IMF_NAMESPACE;
@@ -26,8 +31,38 @@ std::string fileKey(const std::string& filename) {
     const auto path = fs::u8path(filename);
     if (!fs::is_regular_file(path)) throw std::runtime_error("请选择普通 EXR 文件。");
     const auto bytes = fs::file_size(path);
-    if (bytes > 256 * MiB) throw std::runtime_error("EXR 文件超过 256 MiB 上限。");
     return Json::array({filename, bytes, fs::last_write_time(path).time_since_epoch().count()}).dump();
+}
+// OpenEXR can decompress a complete chunk even when the frame buffer only
+// requests one layer. Estimate scratch separately from the destination plane.
+std::size_t chunkBytes(const exr::Header& header, const Part& part) {
+    std::size_t stride = 0;
+    for (int type : part.types) stride += type == exr::HALF ? 2 : 4;
+    if (header.hasTileDescription()) {
+        const auto& tile = header.tileDescription();
+        if (!tile.xSize || !tile.ySize || tile.xSize > 16384 || tile.ySize > 16384)
+            throw std::runtime_error("EXR 瓦片尺寸无效。");
+        return stride * tile.xSize * tile.ySize;
+    }
+    const int rows = exr::getCompressionNumScanlines(header.compression());
+    if (rows < 1) throw std::runtime_error("EXR 压缩方式无效。");
+    return stride * part.width * std::min(part.height, rows);
+}
+int decodeThreads(const Part& part, std::size_t destinationBytes) {
+    const int normal = std::clamp<int>(std::thread::hardware_concurrency(),4,16);
+    // Allow for compressed, unpacked and intermediate data per worker.
+    const std::size_t scratch = 3 * part.chunkBytes;
+    if (scratch * normal <= 256 * MiB && destinationBytes <= 256 * MiB) return normal;
+    std::size_t budget = 1024 * MiB;
+#ifdef _WIN32
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory))
+        budget = std::min(memory.ullAvailPhys, memory.ullAvailPageFile) / 4;
+#endif
+    if (destinationBytes + scratch > budget)
+        throw std::runtime_error("当前可用内存不足以解码所选 EXR 图层和数据块。请释放内存后重试。");
+    return static_cast<int>(std::min<std::size_t>(normal, (budget - destinationBytes) / scratch));
 }
 Json window(const IMATH_NAMESPACE::Box2i& box) {
     return {{"xMin",box.min.x},{"yMin",box.min.y},{"xMax",box.max.x},{"yMax",box.max.y}};
@@ -78,7 +113,6 @@ Header& Preview::header(const std::string& filename, bool& hit) {
     exr::MultiPartInputFile file(filename.c_str(), 4);
     if (file.parts() < 1 || file.parts() > 32) throw std::runtime_error("EXR Part 数量超过上限。");
     Header result; result.key = key;
-    std::uint64_t budget = 0;
     for (int index = 0; index < file.parts(); ++index) {
         const auto& h = file.header(index);
         if (h.hasType() && exr::isDeepData(h.type())) throw std::runtime_error("当前版本不支持 Deep EXR。");
@@ -96,8 +130,7 @@ Header& Preview::header(const std::string& filename, bool& hit) {
             if (part.channels.size() > 256) throw std::runtime_error("EXR 通道数超过上限。");
         }
         if (part.channels.empty()) throw std::runtime_error("EXR 没有可读取通道。");
-        budget += static_cast<std::uint64_t>(width*height) * part.channels.size() * 4;
-        if (budget > 1024*MiB) throw std::runtime_error("EXR 全通道展开超过 1024 MiB 上限。请减少导出通道或降低分辨率。");
+        part.chunkBytes = chunkBytes(h, part);
         part.metadata = {{"name", h.hasName() ? h.name() : ""}, {"width",width}, {"height",height},
             {"channels",part.channels}, {"dataWindow",window(dw)}, {"displayWindow",window(h.displayWindow())},
             {"compression",static_cast<int>(h.compression())}};
@@ -129,21 +162,28 @@ std::shared_ptr<Plane> Preview::read(const std::string& filename, const Header& 
     auto plane = std::make_shared<Plane>();
     plane->fileKey = info.key; plane->partIndex = partIndex;
     plane->width = part.width; plane->height = part.height;
-    std::size_t begin = 0, end = part.channels.size();
-    const std::size_t fullBytes = static_cast<std::size_t>(part.width)*part.height*part.channels.size()*4;
-    if (fullBytes > PlaneLimit) {
-        begin = part.channels.size(); end = 0;
-        for (const auto& name : names) {
-            const auto index = static_cast<std::size_t>(std::find(part.channels.begin(), part.channels.end(), name)-part.channels.begin());
-            begin = std::min(begin,index); end = std::max(end,index+1);
-        }
+    const std::size_t pixels = static_cast<std::size_t>(part.width) * part.height;
+    // Keep the small-Part cache path. For large Parts, gather exact indices in
+    // file order, so intervening AOVs are skipped and repeated scalars occur once.
+    const bool wholePart = pixels * part.channels.size() * sizeof(float) <= PlaneLimit;
+    std::vector<std::size_t> indices;
+    indices.reserve(wholePart ? part.channels.size() : names.size());
+    plane->half = true;
+    for (std::size_t i = 0; i < part.channels.size(); ++i) {
+        if (!wholePart && std::find(names.begin(),names.end(),part.channels[i]) == names.end()) continue;
+        indices.push_back(i);
+        plane->channels.push_back(part.channels[i]);
+        if (part.types[i] != exr::HALF) plane->half = false;
     }
-    plane->channels.assign(part.channels.begin()+begin,part.channels.begin()+end);
-    plane->half = std::all_of(part.types.begin()+begin,part.types.begin()+end,[](int type){ return type == exr::HALF; });
+    const std::size_t samples = pixels * indices.size();
+    const std::size_t destinationBytes = samples * (plane->half ? 2 : 4);
+    if (!samples || destinationBytes > PreviewLimit)
+        throw std::runtime_error("所选 EXR 通道的像素缓冲区无效或超过 512 MiB。");
+    const int threads = decodeThreads(part, destinationBytes);
     const auto openStart = Clock::now();
     Clock::time_point closeStart;
     {
-        exr::MultiPartInputFile source(filename.c_str(), std::clamp<int>(std::thread::hardware_concurrency(),4,16));
+        exr::MultiPartInputFile source(filename.c_str(), threads);
         timing["sourceOpenMs"] = elapsed(openStart);
         const auto selectStart = Clock::now();
         if (source.parts() != static_cast<int>(info.parts.size())) throw std::runtime_error("EXR Part 在读取时发生变化。");
@@ -153,11 +193,11 @@ std::shared_ptr<Plane> Preview::read(const std::string& filename, const Header& 
             throw std::runtime_error("EXR 头信息在读取时发生变化。");
         for (std::size_t i=0; i<plane->channels.size(); ++i) {
             const auto* channel = h.channels().findChannel(plane->channels[i].c_str());
-            if (!channel || channel->xSampling != 1 || channel->ySampling != 1 || channel->type != part.types[begin+i])
+            if (!channel || channel->xSampling != 1 || channel->ySampling != 1 || channel->type != part.types[indices[i]])
                 throw std::runtime_error("EXR 通道在读取时发生变化。");
         }
         timing["partValidationMs"] = elapsed(selectStart);
-        plane->allocate(static_cast<std::size_t>(part.width)*part.height*plane->channels.size(), &timing);
+        plane->allocate(samples, &timing);
         timing["outputAllocationBytes"] = plane->byteSize();
         const auto frameBufferStart = Clock::now();
         const std::size_t sampleBytes = plane->half ? 2 : 4;

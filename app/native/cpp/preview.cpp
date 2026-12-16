@@ -73,7 +73,7 @@ PreviewResult Preview::result(const Json& request) {
         channels.push_back(source->channels[c]); indices.push_back(c);
     }
     const std::size_t samples = static_cast<std::size_t>(width)*height*channels.size();
-    if (samples*(source->half?2:4) > 512*MiB) throw std::runtime_error("预览超过 512 MiB 上限。");
+    if (samples*(source->half?2:4) > PreviewLimit) throw std::runtime_error("预览超过 512 MiB 上限。");
     auto output = source;
     if (width != source->width || height != source->height || channels != source->channels) {
         output = std::make_shared<Plane>();
