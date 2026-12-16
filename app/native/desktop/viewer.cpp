@@ -13,6 +13,7 @@
 #include <QDateTime>
 #include <QClipboard>
 #include <QGuiApplication>
+#include <QWinEventNotifier>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -223,6 +224,45 @@ void FrameStore::put(const QString&id,const QImage&image){
     images.insert(id,image);bytes+=image.sizeInBytes();
 }
 void FrameStore::clear(){QMutexLocker lock(&mutex);images.clear();bytes=0;}
+// One deadline per frame. Do not rely on the polling timer being able to
+// wake a background or occluded window at millisecond granularity.
+class Viewer::PlaybackAlarm {
+    HANDLE handle_=nullptr;
+    std::unique_ptr<QWinEventNotifier> notifier_;
+    Clock::time_point armed_{};
+public:
+    explicit PlaybackAlarm(Viewer* viewer){
+        if(qEnvironmentVariableIntValue("OWLSIGHT_DISABLE_PLAYBACK_ALARM"))return;
+        constexpr DWORD highResolution=0x00000002; // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+        handle_=CreateWaitableTimerExW(nullptr,nullptr,highResolution,TIMER_MODIFY_STATE|SYNCHRONIZE);
+        if(!handle_)return; // older Windows: retain the polling fallback
+        notifier_=std::make_unique<QWinEventNotifier>(handle_);
+        QObject::connect(notifier_.get(),&QWinEventNotifier::activated,viewer,[this,viewer]{
+            armed_={};
+            if(viewer->playing&&!viewer->grid)viewer->tick();
+        });
+    }
+    ~PlaybackAlarm(){
+        notifier_.reset();
+        if(handle_){CancelWaitableTimer(handle_);CloseHandle(handle_);}
+    }
+    bool enabled() const {return handle_!=nullptr;}
+    void schedule(Clock::time_point deadline){
+        if(!handle_||deadline==armed_)return;
+        if(deadline==Clock::time_point{}){
+            CancelWaitableTimer(handle_);armed_={};return;
+        }
+        const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(deadline-Clock::now()).count();
+        LARGE_INTEGER due{};
+        due.QuadPart=-std::max<long long>(1,(ns+99)/100);
+        if(SetWaitableTimer(handle_,&due,0,nullptr,nullptr,FALSE))armed_=deadline;
+    }
+};
+void Viewer::armPlayback(){
+    const bool ready=playing&&!opening&&!grid&&!handoff_&&!sequence.files.empty()&&
+        shownIndex_==index&&shownLayer_==selected&&!shownKey.isEmpty();
+    playbackAlarm_->schedule(ready?nextFrame:Clock::time_point{});
+}
 Viewer::Viewer(FrameStore*s,QObject*p):QObject(p),store(s){
     settingsPath=QCoreApplication::applicationDirPath()+"/settings/qtquick-settings-v020.json";
     bool createSettings=!QFileInfo::exists(settingsPath);
@@ -248,6 +288,7 @@ Viewer::Viewer(FrameStore*s,QObject*p):QObject(p),store(s){
     if(createSettings)saveSettings();
     if(qEnvironmentVariableIntValue("OWLSIGHT_DISABLE_GPU")!=0)gpuEnabled_=false;
     updateCacheBudget(true);
+    playbackAlarm_=std::make_unique<PlaybackAlarm>(this);
     connect(&timer,&QTimer::timeout,this,&Viewer::tick);timer.setTimerType(Qt::PreciseTimer);timer.start(2);
 }
 void Viewer::updateCacheBudget(bool initial){
@@ -298,7 +339,7 @@ void Viewer::startRecording(){
         error="无法开始记录日志："+log.errorString();return;
     }
     logging=true;engine.setDiagnostics(true);nextLogFlush_=Clock::now();
-    event("session.start",{{"gpuEnabled",gpuEnabled_},{"gpuModes","0,2"},{"readyMeaning","CPU image ready or GPU commands recorded, not monitor presentation"},{"decodeLimit",engine.decodeLimit()},{"gpuTextureBudgetMiB",1024},
+    event("session.start",{{"precisePlaybackAlarm",playbackAlarm_->enabled()},{"gpuEnabled",gpuEnabled_},{"gpuModes","0,2"},{"readyMeaning","CPU image ready or GPU commands recorded, not monitor presentation"},{"decodeLimit",engine.decodeLimit()},{"gpuTextureBudgetMiB",1024},
         {"foregroundWorkerEnabled",engine.foregroundWorkerEnabled()},{"pipeline",jsonVariant(engine.statistics())},
         {"texturePoolEnabled",qEnvironmentVariableIntValue("OWLSIGHT_DISABLE_TEXTURE_POOL")==0},
         {"asyncUploadEnabled",qEnvironmentVariableIntValue("OWLSIGHT_DISABLE_UPLOAD_PREPARE")==0},
@@ -397,29 +438,42 @@ void Viewer::schedule(){
     const int count=int(sequence.files.size());
     const auto advance=[&](int start,int steps){int n=start+steps;return n<count?n:loop?n%count:-1;};
     const int capacity=int(std::min<size_t>(count,std::max<size_t>(1,engine.prefetchCapacity(frameCost_))));
-    const int runway=std::min(std::max(0,capacity-1),std::max(1,(fps+3)/4));
-    int ahead=0;
-    for(int d=1;d<capacity;++d){const int n=advance(index,d);if(n<0||!engine.has(key(n,selected)))break;++ahead;}
-    continuousAhead_=ahead;
-    engine.setBackgroundLimit(playing&&ahead>=runway?1:2);
-    std::unordered_set<std::string> needed{key(index,selected)};
-    std::vector<int> missing;
-    bool full=engine.has(key(index,selected));
-    for(int d=1;d<capacity;++d){
-        const int n=advance(index,d);if(n<0)break;
-        auto id=key(n,selected);needed.insert(id);
-        if(!engine.has(id)){full=false;if(missing.size()<4)missing.push_back(n);}
+    const auto stamp=playing&&loop&&capacity==count?engine.residentStamp():0;
+    if(stamp&&stamp==residentStamp_&&residentGeneration_==generation&&residentCount_==count){
+        continuousAhead_=count-1;
+    }else{
+        // Build the queue and measure contiguous coverage in one pass. Only
+        // memoize a complete loop if no frame was reclaimed during the scan.
+        const int runway=std::min(std::max(0,capacity-1),std::max(1,(fps+3)/4));
+        std::unordered_set<std::string> needed;
+        std::vector<int> missing;
+        const auto current=key(index,selected);
+        needed.insert(current);
+        const bool cached=engine.has(current);
+        bool full=cached;
+        int ahead=0;
+        for(int d=1;d<capacity;++d){
+            const int n=advance(index,d);if(n<0)break;
+            auto id=key(n,selected);
+            if(!engine.has(id)){full=false;if(missing.size()<4)missing.push_back(n);}
+            else if(d==ahead+1)++ahead;
+            needed.insert(std::move(id));
+        }
+        continuousAhead_=ahead;
+        engine.setBackgroundLimit(playing&&ahead>=runway?1:2);
+        std::vector<int> idle;
+        if(!playing&&full&&elapsed(lastInput_)>=600&&layers.size()>1&&engine.cacheBytes()+frameCost_<=engine.budget()){
+            for(int d=1;d<=std::min(2,int(layers.size())-1);++d){int l=(selected+d)%int(layers.size());idle.push_back(l);needed.insert(key(index,l));}
+            engine.setBackgroundLimit(1);
+        }
+        engine.retainQueued(needed);
+        if(!cached)request(index,selected);
+        for(int n:missing)request(n,selected,false,false);
+        for(int l:idle)request(index,l,false,false);
+        if(full&&stamp&&stamp==engine.residentStamp()){
+            residentStamp_=stamp;residentGeneration_=generation;residentCount_=count;
+        }
     }
-    std::vector<int> idle;
-    if(!playing&&full&&elapsed(lastInput_)>=600&&layers.size()>1&&engine.cacheBytes()+frameCost_<=engine.budget()){
-        for(int d=1;d<=std::min(2,int(layers.size())-1);++d){int l=(selected+d)%int(layers.size());idle.push_back(l);needed.insert(key(index,l));}
-        engine.setBackgroundLimit(1);
-    }
-    engine.retainQueued(needed);
-    // The foreground always enters before speculative work.
-    if(!engine.has(key(index,selected)))request(index,selected);
-    for(int n:missing)request(n,selected,false,false);
-    for(int l:idle)request(index,l,false,false);
     std::vector<GpuPrepared> prepared;
     if(playing&&gpuEligible())for(int d=1;d<=2;++d){
         const int n=advance(index,d);if(n<0)break;
@@ -457,7 +511,7 @@ void Viewer::gpuSubmitted(quint64 serial,quint64 gen,const QString& id,const QVa
     accepted(gpuFrame_->pixels);
     shownKey=id;shownInfo=gpuFrame_->info;source="gpu://frame/"+QString::number(serial);
     title=QFileInfo(qs(sequence.files[index])).fileName();
-    stateDirty_=true;emit imageSourceChanged();emit changed();
+    armPlayback();stateDirty_=true;emit imageSourceChanged();emit changed();
     event("frame.ready",{{"frame",sequence.numbers[index]},{"layer",selected},{"path","gpu"},
         {"stage","commands-recorded"},{"serial",QVariant::fromValue(serial)}});
 }
@@ -605,6 +659,7 @@ void Viewer::tick(){
             if(index+1<int(sequence.files.size()))++index;
             else if(loop)index=0;
             else playing=false;
+            if(logging)event("playback.deadline",{{"lateMs",elapsed(nextFrame)},{"index",index}});
             nextFrame+=interval;fastDirty_=true;nextSchedule_=now;
         }
         if(grid){
@@ -642,6 +697,7 @@ void Viewer::tick(){
             event("pipeline.stats",stats);nextStats_=now+std::chrono::seconds(1);
         }
     }
+    armPlayback();
     if(fastDirty_){fastDirty_=false;stateDirty_=true;stateCache_["frameIndex"]=index;stateCache_["frame"]=frameNumber();emit changedFast();}
     if(dirty){stateDirty_=true;emit changed();}
 }
@@ -733,6 +789,7 @@ void Viewer::command(const QString&name,const QVariant&value){
     else if(name=="colorDisplay"){auto display=utf(value.toString());colorSelection["display"]=display;if(colorCatalog.contains("defaults")&&colorCatalog["defaults"].contains(display))colorSelection["view"]=colorCatalog["defaults"][display];selectionVariantDirty_=true;requestColor();}
     else if(name=="colorView"){colorSelection["view"]=utf(value.toString());selectionVariantDirty_=true;requestColor();}
     else if(name=="colorLook"){auto look=value.toString();colorSelection["lookMode"]=look=="跟随配置"?"config":look=="无 Look"?"none":"override";colorSelection["look"]=utf(look);selectionVariantDirty_=true;requestColor();}
+    armPlayback();
     if(name=="cache"||name=="cacheAutomatic"||name=="defaultResolution"||name=="showHints"||name=="showInfo")saveSettings();
     stateDirty_=true;emit changed();
 }

@@ -252,6 +252,12 @@ std::shared_ptr<Frame> Engine::cached(const std::string& key){
     auto it=cache_.find(key);if(it==cache_.end())return {};it->second.use=++use_;return it->second.frame;
 }
 bool Engine::has(const std::string& key){std::lock_guard lock(mutex_);return cache_.count(key)>0||transientKey_==key;}
+// Zero excludes temporary, over-budget frames which disappear on a seek.
+// Resident entries only leave cache_ via the two eviction paths.
+uint64_t Engine::residentStamp(){
+    std::lock_guard lock(mutex_);
+    return transient_?0:evicted_+1;
+}
 bool Engine::pending(const std::string& key){std::lock_guard lock(mutex_);return pending_.count(std::to_string(epoch_.load())+"|"+key)>0;}
 void Engine::purge(){
     std::lock_guard lock(mutex_);
@@ -279,6 +285,8 @@ size_t Engine::prefetchCapacity(size_t frameBytes){
 }
 void Engine::setPlayHead(const std::string& context,int head,int length,bool loop,int shown,int protectAhead){
     std::lock_guard lock(mutex_);
+    if(context==activeCtx_&&head==activeHead_&&shown==activeShown_&&length==activeLength_&&
+       loop==activeLoop_&&protectAhead==protectAhead_&&jobs_.empty())return;
     if(context!=activeCtx_||head!=activeHead_){transient_.reset();transientKey_.clear();}
     activeCtx_=context;activeHead_=head;activeShown_=shown;activeLength_=std::max(1,length);activeLoop_=loop;protectAhead_=std::max(0,protectAhead);
     if(foregroundWorkerEnabled_){

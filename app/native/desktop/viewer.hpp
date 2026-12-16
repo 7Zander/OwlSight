@@ -51,6 +51,9 @@ public:
     Q_INVOKABLE void command(const QString& name,const QVariant& value=QVariant());
     Q_INVOKABLE void open(const QUrl& url);
     void tick();
+    bool pendingPlaybackFrame() const {
+        return playing&&gpuEligible()&&gpuFrame_&&gpuFrame_->generation==generation&&gpuFrame_->key!=shownKey;
+    }
     bool busyForUpdates() const { return playing||opening; }
 signals:
     void changed();
@@ -126,4 +129,9 @@ private:
     std::string key(int frame,int layer,bool thumb=false) const;
     void request(int frame,int layer,bool thumb=false,bool priority=true);
     void render(const std::shared_ptr<owl::desktop::Frame>&,int layer,bool thumb,const std::string& key);
+    class PlaybackAlarm;
+    std::unique_ptr<PlaybackAlarm> playbackAlarm_;
+    void armPlayback();
+    uint64_t residentStamp_=0,residentGeneration_=0;
+    int residentCount_=0;
 };

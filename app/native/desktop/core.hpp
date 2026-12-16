@@ -89,6 +89,7 @@ public:
     void request(const std::string& key,const Json& request,uint64_t epoch,bool foreground,int position,const std::string& context);
     std::shared_ptr<Frame> cached(const std::string& key);
     bool has(const std::string& key);
+    uint64_t residentStamp();
     void purge();
     void setPlayHead(const std::string& context,int head,int length,bool loop,int shown=-1,int protectAhead=12);
     void setBackgroundLimit(int limit);

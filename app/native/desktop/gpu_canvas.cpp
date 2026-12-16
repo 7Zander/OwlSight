@@ -2,6 +2,8 @@
 #include "gpu_canvas.hpp"
 #include "upload_payload.hpp"
 #include <QFile>
+#include <QQuickWindow>
+#include <qpa/qplatformwindow.h>
 #include <QMatrix4x4>
 #include <rhi/qrhi.h>
 #include <rhi/qshader.h>
@@ -322,6 +324,17 @@ void GpuCanvas::setViewer(Viewer* value){
     viewer_=value;
     if(value){
         connect(value,&Viewer::gpuFrameChanged,this,[this]{update();});
+        // A frame deadline already provides pacing. Flush only Qt's pending
+        // window update after the GUI tick, without waiting another idle timer.
+        // Keep the render loop, synchronization and swap interval under Qt.
+        if(!qEnvironmentVariableIntValue("OWLSIGHT_DISABLE_PLAYBACK_FLUSH")){
+            connect(value,&Viewer::gpuFrameChanged,this,[this]{
+                auto* w=window();
+                if(!viewer_||!viewer_->pendingPlaybackFrame()||!w||!w->isExposed())return;
+                auto* platform=w->handle();
+                if(platform&&platform->hasPendingUpdateRequest())platform->deliverUpdateRequest();
+            },Qt::QueuedConnection);
+        }
         connect(this,&GpuCanvas::submitted,value,&Viewer::gpuSubmitted);
         connect(this,&GpuCanvas::unavailable,value,&Viewer::gpuUnavailable);
         connect(this,&GpuCanvas::cacheStatistics,value,&Viewer::gpuStatistics);
