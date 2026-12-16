@@ -18,7 +18,7 @@ Json displayRange(float low, float high) {
     return Json::array({static_cast<double>(low), high > low ? static_cast<double>(high) : static_cast<double>(low)+1.});
 }
 }
-PreviewResult Preview::result(const Json& request) {
+PreviewResult Preview::result(const Json& request, bool diagnostics) {
     const auto started = Clock::now();
     if (!request.is_object()) throw std::runtime_error("预览请求无效。");
     if (request.value("warmup",false)) {
@@ -28,9 +28,13 @@ PreviewResult Preview::result(const Json& request) {
     }
     const auto filename = request.at("file").get<std::string>();
     bool headerHit = false;
-    const auto& info = header(filename,headerHit);
-    Json timing = {{"headerMs",elapsed(started)}};
+    std::shared_ptr<Input> input;
+    const auto owner = header(filename,headerHit,input);
+    const auto& info = *owner;
+    Json timing;
+    if (diagnostics) timing["headerMs"] = elapsed(started);
     if (!request.contains("view") || request.at("view").is_null()) {
+        if (!diagnostics) return {{{"parts",Json::array()},{"sourceParts",info.metadata()}}, {}};
         return {{{"parts",Json::array()},{"sourceParts",info.metadata()},
             {"diagnostics",{{"timing",timing},{"headerCacheHit",headerHit},{"resources",processSample()},
                 {"decoder","cpp-openexr"},{"decoderVersion","0.2.0"}}}}, {}};
@@ -60,7 +64,9 @@ PreviewResult Preview::result(const Json& request) {
     if ((divisor!=1 && divisor!=2 && divisor!=3 && divisor!=4 && divisor!=8) || (edge!=0 && edge!=300))
         throw std::runtime_error("预览分辨率无效。");
     bool planeHit = false;
-    const auto source = read(filename,info,partIndex,names,planeHit,timing);
+    std::size_t scratchBytes = 0;
+    const auto source = read(filename,info,partIndex,names,planeHit,diagnostics ? &timing : nullptr,
+                             std::move(input),scratchBytes);
     const auto prepareStart = Clock::now();
     const double scale = edge ? std::min(1.0/divisor,static_cast<double>(edge)/std::max(part.width,part.height)) : 1.0/divisor;
     // nearbyint uses the default round-to-even mode, matching the previous preview's dimensions.
@@ -95,7 +101,7 @@ PreviewResult Preview::result(const Json& request) {
     Json metadata = {{"parts",Json::array({{{"width",width},{"height",height},
         {"channels",channels},{"pixelType",output->half ? "half":"float"}}})},
         {"sourceParts",info.metadata()},{"channelMap",mapping},{"divisor",divisor}};
-    timing["selectResizePackMs"] = elapsed(prepareStart);
+    if (diagnostics) timing["selectResizePackMs"] = elapsed(prepareStart);
     const auto rangeStart = Clock::now();
     if (view.value("range",false)) {
         const float infinity = std::numeric_limits<float>::infinity();
@@ -115,6 +121,12 @@ PreviewResult Preview::result(const Json& request) {
         }
         metadata["range"] = displayRange(rgbLow,rgbHigh);
     }
+    // Keep the existing floor for small chunks and cache hits. Carry this cost
+    // independently of logging so recording never changes prefetch decisions.
+    const std::size_t working = source->byteSize() + (output == source ? 0 : output->byteSize())
+        + std::max<std::size_t>(32 * MiB, scratchBytes);
+    if (!diagnostics) return {std::move(metadata),std::move(output),working};
+    timing["workingEstimateBytes"] = working;
     timing["rangeMs"] = elapsed(rangeStart);
     timing["nativeBeforeWriteMs"] = elapsed(started);
     metadata["diagnostics"] = {{"timing",timing},{"headerCacheHit",headerHit},{"planeCacheHit",planeHit},
@@ -124,7 +136,7 @@ PreviewResult Preview::result(const Json& request) {
         {"previewCopyBytes",output==source?0:output->byteSize()},{"planeCacheBytes",planeBytes_},{"fileBytes",Json::parse(info.key).at(1)},
         {"resources",processSample()},{"decoder","cpp-openexr"},{"decoderVersion","0.2.0"}};
     metadata["diagnostics"]["pixelHandoffCopyBytes"]=0;
-    return {std::move(metadata),std::move(output)};
+    return {std::move(metadata),std::move(output),working};
 }
 void Preview::respond(const Json& request) {
     auto output=result(request);

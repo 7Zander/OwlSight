@@ -81,7 +81,7 @@ for (const module of modules) {
 
 // Dynamically loaded plugins cannot be found in PE imports. Keep dialog icons
 // and the Windows TLS backend; OpenSSL and unrelated platform plugins are omitted.
-const plugins = ['platforms/qwindows.dll', 'imageformats/qico.dll', 'imageformats/qsvg.dll',
+const plugins = ['platforms/qwindows.dll', 'imageformats/qico.dll', 'imageformats/qjpeg.dll', 'imageformats/qsvg.dll',
   'iconengines/qsvgicon.dll', 'networkinformation/qnetworklistmanager.dll', 'tls/qschannelbackend.dll'];
 for (const plugin of plugins) copy(path.join(qt, 'plugins', plugin), path.join(destination, 'plugins', plugin));
 

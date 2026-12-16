@@ -131,10 +131,10 @@ ApplicationWindow {
                     c.beginPath();c.moveTo(30,10);c.lineTo(66,10);c.lineTo(86,30);c.lineTo(86,94);c.quadraticCurveTo(86,102,78,102);c.lineTo(30,102);c.quadraticCurveTo(22,102,22,94);c.lineTo(22,18);c.quadraticCurveTo(22,10,30,10);c.stroke()
                     c.beginPath();c.moveTo(66,10);c.lineTo(66,30);c.lineTo(86,30);c.stroke();c.strokeRect(34,42,40,28)
                     c.beginPath();c.arc(45,50,3,0,Math.PI*2);c.stroke();c.beginPath();c.moveTo(35,66);c.lineTo(45,56);c.lineTo(53,63);c.lineTo(62,51);c.lineTo(73,66);c.stroke()
-                    c.fillStyle="#66808a";c.font="16px sans-serif";c.textAlign="center";c.fillText("EXR",54,90)
+                    c.fillStyle="#66808a";c.font="16px sans-serif";c.textAlign="center";c.fillText("IMG",54,90)
                 }
             }
-            Text { y:134; anchors.horizontalCenter: parent.horizontalCenter; text:"将 EXR 文件或序列文件夹拖放到此处";color:"#666";font.pixelSize:16 }
+            Text { y:134; anchors.horizontalCenter: parent.horizontalCenter; text:"拖入 EXR、JPG、PNG 图片或序列文件夹";color:"#666";font.pixelSize:16 }
             OwlButton { y:178; width:104; height:34; anchors.horizontalCenter:parent.horizontalCenter;text:"浏览文件";onClicked:files.open();background:Rectangle{radius:4;color:parent.hovered?"#378ba5":"#2c778e"} }
         }
         Image {
@@ -239,7 +239,7 @@ ApplicationWindow {
             Text{id:info;anchors.fill:parent;anchors.margins:6;leftPadding:3;text:s.info;font.pixelSize:10;color:"#aaa";elide:Text.ElideRight}
         }
         Rectangle {anchors.fill:parent;visible:s.opening;color:"#eb181818";MouseArea{anchors.fill:parent}
-            Row {anchors.centerIn:parent;spacing:12;BusyIndicator{width:24;height:24;running:s.opening} Text{anchors.verticalCenter:parent.verticalCenter;text:"正在读取 EXR…";color:"#aaa"}}
+            Row {anchors.centerIn:parent;spacing:12;BusyIndicator{width:24;height:24;running:s.opening} Text{anchors.verticalCenter:parent.verticalCenter;text:"正在读取图像…";color:"#aaa"}}
         }
         DropArea{anchors.fill:parent;onDropped:(drop)=>{if(drop.hasUrls){fitImage();viewer.open(drop.urls[0])}}}
     }
@@ -405,7 +405,7 @@ ApplicationWindow {
             }
         }
     }
-    FileDialog{id:files;title:"打开 EXR";nameFilters:["OpenEXR (*.exr)"];onAccepted:{fitImage();viewer.open(selectedFile)}}
+    FileDialog{id:files;title:"打开图像或序列帧";nameFilters:["支持的图像 (*.exr *.jpg *.jpeg *.png)","OpenEXR (*.exr)","JPEG (*.jpg *.jpeg)","PNG (*.png)"];onAccepted:{fitImage();viewer.open(selectedFile)}}
     FileDialog{id:ocioFile;title:"加载 OCIO 配置";nameFilters:["OCIO (*.ocio *.ocioz)"];onAccepted:act("colorSource",selectedFile.toString())}
     Shortcut{sequence:"Ctrl+O";onActivated:files.open()}
     Shortcut{sequence:"Ctrl+F";onActivated:win.fullScreen()}

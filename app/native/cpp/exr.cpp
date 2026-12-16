@@ -29,6 +29,17 @@ std::string fileKey(const std::string& filename) {
     if (filename.empty() || filename.find('\0') != std::string::npos)
         throw std::runtime_error("文件路径无效。");
     const auto path = fs::u8path(filename);
+#ifdef _WIN32
+    // Fetch type, size and timestamp together. Follow links using the original
+    // filesystem path below, as GetFileAttributesEx reports the link itself.
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr) &&
+        !(attr.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY))) {
+        const auto bytes = (std::uint64_t(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+        const auto stamp = (std::uint64_t(attr.ftLastWriteTime.dwHighDateTime) << 32) | attr.ftLastWriteTime.dwLowDateTime;
+        return Json::array({filename, bytes, stamp}).dump();
+    }
+#endif
     if (!fs::is_regular_file(path)) throw std::runtime_error("请选择普通 EXR 文件。");
     const auto bytes = fs::file_size(path);
     return Json::array({filename, bytes, fs::last_write_time(path).time_since_epoch().count()}).dump();
@@ -48,10 +59,15 @@ std::size_t chunkBytes(const exr::Header& header, const Part& part) {
     if (rows < 1) throw std::runtime_error("EXR 压缩方式无效。");
     return stride * part.width * std::min(part.height, rows);
 }
+int normalThreads() {
+    static const int threads = std::clamp<int>(std::thread::hardware_concurrency(),4,16);
+    return threads;
+}
+std::size_t workerScratch(const Part& part) { return 3 * part.chunkBytes; }
 int decodeThreads(const Part& part, std::size_t destinationBytes) {
-    const int normal = std::clamp<int>(std::thread::hardware_concurrency(),4,16);
+    const int normal = normalThreads();
     // Allow for compressed, unpacked and intermediate data per worker.
-    const std::size_t scratch = 3 * part.chunkBytes;
+    const std::size_t scratch = workerScratch(part);
     if (scratch * normal <= 256 * MiB && destinationBytes <= 256 * MiB) return normal;
     std::size_t budget = 1024 * MiB;
 #ifdef _WIN32
@@ -102,15 +118,31 @@ Preview::Preview() {
     exr::Header::setMaxTileSize(16384,16384);
     initializationMs_ = elapsed(start);
 }
-Header& Preview::header(const std::string& filename, bool& hit) {
+struct Preview::Input {
+    exr::MultiPartInputFile file;
+    Input(const std::string& name, int threads) : file(name.c_str(), threads) {}
+};
+std::shared_ptr<const Header> Preview::header(const std::string& filename, bool& hit, std::shared_ptr<Input>& input) {
+    // Share immutable metadata across workers, never file handles or pixel planes.
+    // No directory or file I/O is performed with this lock held.
+    static std::mutex cacheMutex;
+    static std::list<std::shared_ptr<const Header>> headers;
     const auto key = fileKey(filename);
-    for (auto it = headers_.begin(); it != headers_.end(); ++it) {
-        if (it->key != key) continue;
-        hit = true; headers_.splice(headers_.end(), headers_, it);
-        return headers_.back();
+    const auto findHeader = [&]() -> std::shared_ptr<const Header> {
+        for (auto it = headers.begin(); it != headers.end(); ++it) {
+            if ((*it)->key != key) continue;
+            headers.splice(headers.end(), headers, it);
+            return headers.back();
+        }
+        return {};
+    };
+    {
+        std::lock_guard lock(cacheMutex);
+        if (auto found = findHeader()) { hit = true; return found; }
     }
     hit = false;
-    exr::MultiPartInputFile file(filename.c_str(), 4);
+    input = std::make_shared<Input>(filename, normalThreads());
+    auto& file = input->file;
     if (file.parts() < 1 || file.parts() > 32) throw std::runtime_error("EXR Part 数量超过上限。");
     Header result; result.key = key;
     for (int index = 0; index < file.parts(); ++index) {
@@ -139,12 +171,16 @@ Header& Preview::header(const std::string& filename, bool& hit) {
     if (fileKey(filename) != key) throw std::runtime_error("读取时文件发生变化，请重新打开。");
     // Metadata shares the same bounded protocol as the previous helper.
     if (result.metadata().dump().size() > MiB/2) throw std::runtime_error("EXR 头信息超过上限。");
-    headers_.push_back(std::move(result));
-    while (headers_.size() > 256) headers_.pop_front();
-    return headers_.back();
+    auto published = std::make_shared<const Header>(std::move(result));
+    std::lock_guard lock(cacheMutex);
+    if (auto found = findHeader()) return found;
+    headers.push_back(published);
+    if (headers.size() > 256) headers.pop_front();
+    return published;
 }
 std::shared_ptr<Plane> Preview::read(const std::string& filename, const Header& info, int partIndex,
-    const std::vector<std::string>& names, bool& hit, Json& timing) {
+    const std::vector<std::string>& names, bool& hit, Json* timing,
+    std::shared_ptr<Input> input, std::size_t& scratchBytes) {
     const auto start = Clock::now();
     for (auto it = planes_.end(); it != planes_.begin();) {
         --it;
@@ -154,7 +190,8 @@ std::shared_ptr<Plane> Preview::read(const std::string& filename, const Header& 
                 return std::find(plane->channels.begin(), plane->channels.end(), name) != plane->channels.end();
             })) continue;
         auto result = plane; planes_.splice(planes_.end(), planes_, it);
-        hit = true; timing["sourceReadDecodeMs"] = elapsed(start);
+        scratchBytes = result->decodeScratchBytes;
+        hit = true; if (timing) (*timing)["sourceReadDecodeMs"] = elapsed(start);
         return result;
     }
     hit = false;
@@ -180,11 +217,24 @@ std::shared_ptr<Plane> Preview::read(const std::string& filename, const Header& 
     if (!samples || destinationBytes > PreviewLimit)
         throw std::runtime_error("所选 EXR 通道的像素缓冲区无效或超过 512 MiB。");
     const int threads = decodeThreads(part, destinationBytes);
+    scratchBytes = workerScratch(part) * threads;
+    plane->decodeScratchBytes = scratchBytes;
     const auto openStart = Clock::now();
     Clock::time_point closeStart;
     {
-        exr::MultiPartInputFile source(filename.c_str(), threads);
-        timing["sourceOpenMs"] = elapsed(openStart);
+        // Reuse this request's header stream unless the chunk budget requires fewer workers.
+        const bool reuse = input && threads == normalThreads();
+        if (!reuse) {
+            input.reset();
+            input = std::make_shared<Input>(filename, threads);
+        }
+        auto& source = input->file;
+        if (timing) {
+            (*timing)["reusedHeaderStream"] = reuse;
+            (*timing)["decodeThreads"] = threads;
+            (*timing)["scratchEstimateBytes"] = scratchBytes;
+        }
+        if (timing) (*timing)["sourceOpenMs"] = elapsed(openStart);
         const auto selectStart = Clock::now();
         if (source.parts() != static_cast<int>(info.parts.size())) throw std::runtime_error("EXR Part 在读取时发生变化。");
         const auto& h = source.header(partIndex);
@@ -196,9 +246,9 @@ std::shared_ptr<Plane> Preview::read(const std::string& filename, const Header& 
             if (!channel || channel->xSampling != 1 || channel->ySampling != 1 || channel->type != part.types[indices[i]])
                 throw std::runtime_error("EXR 通道在读取时发生变化。");
         }
-        timing["partValidationMs"] = elapsed(selectStart);
-        plane->allocate(samples, &timing);
-        timing["outputAllocationBytes"] = plane->byteSize();
+        if (timing) (*timing)["partValidationMs"] = elapsed(selectStart);
+        plane->allocate(samples, timing);
+        if (timing) (*timing)["outputAllocationBytes"] = plane->byteSize();
         const auto frameBufferStart = Clock::now();
         const std::size_t sampleBytes = plane->half ? 2 : 4;
         const std::size_t stride = plane->channels.size()*sampleBytes;
@@ -208,28 +258,29 @@ std::shared_ptr<Plane> Preview::read(const std::string& filename, const Header& 
             frame.insert(plane->channels[i], exr::Slice::Make(plane->half ? exr::HALF : exr::FLOAT,
                 base, h.dataWindow(), stride, stride*part.width));
         }
-        timing["frameBufferSetupMs"] = elapsed(frameBufferStart);
-        timing["partSelectMs"] = elapsed(selectStart);
+        if (timing) (*timing)["frameBufferSetupMs"] = elapsed(frameBufferStart);
+        if (timing) (*timing)["partSelectMs"] = elapsed(selectStart);
         const auto pixelsStart = Clock::now();
         if (h.hasTileDescription()) {
             exr::TiledInputPart input(source,partIndex);
             input.setFrameBuffer(frame);
-            timing["partAttachMs"] = elapsed(pixelsStart);
+            if (timing) (*timing)["partAttachMs"] = elapsed(pixelsStart);
             const auto readStart=Clock::now();
             input.readTiles(0,input.numXTiles(0)-1,0,input.numYTiles(0)-1,0,0);
-            timing["pixelReadCallMs"] = elapsed(readStart);
+            if (timing) (*timing)["pixelReadCallMs"] = elapsed(readStart);
         } else {
             exr::InputPart input(source,partIndex);
             input.setFrameBuffer(frame);
-            timing["partAttachMs"] = elapsed(pixelsStart);
+            if (timing) (*timing)["partAttachMs"] = elapsed(pixelsStart);
             const auto readStart=Clock::now();
             input.readPixels(h.dataWindow().min.y,h.dataWindow().max.y);
-            timing["pixelReadCallMs"] = elapsed(readStart);
+            if (timing) (*timing)["pixelReadCallMs"] = elapsed(readStart);
         }
-        timing["pixelReadDecodeMs"] = elapsed(pixelsStart);
+        if (timing) (*timing)["pixelReadDecodeMs"] = elapsed(pixelsStart);
         closeStart = Clock::now();
     }
-    timing["sourceCloseMs"] = elapsed(closeStart);
+    input.reset();
+    if (timing) (*timing)["sourceCloseMs"] = elapsed(closeStart);
     if (fileKey(filename) != info.key) throw std::runtime_error("读取时文件发生变化，请重新打开。");
     if (plane->byteSize() <= PlaneLimit) {
         while (!planes_.empty() && planeBytes_+plane->byteSize() > PlaneLimit) {
@@ -237,7 +288,7 @@ std::shared_ptr<Plane> Preview::read(const std::string& filename, const Header& 
         }
         planeBytes_ += plane->byteSize(); planes_.push_back(plane);
     }
-    timing["sourceReadDecodeMs"] = elapsed(start);
+    if (timing) (*timing)["sourceReadDecodeMs"] = elapsed(start);
     return plane;
 }
 } // namespace owl

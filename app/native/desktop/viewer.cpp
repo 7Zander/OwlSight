@@ -40,6 +40,9 @@ const std::array<float,4097>& srgbTable(){
     }();
     return table;
 }
+inline float linearFromSrgb(float v){
+    return v<=0.04045f?v/12.92f:std::pow((v+0.055f)/1.055f,2.4f);
+}
 inline float srgb(float v){
     if(!std::isfinite(v))return v;   // NaN / ±inf 继续传播，仍由非有限检查标为洋红
     if(v<=0.f)return 0.f;            // 有限负值结果同为负，后续一律截断到 0
@@ -152,9 +155,9 @@ QImage imageFor(const Frame& frame,const Layer& layer,const QString& component,i
     pool.map(size_t(h),[&](size_t yb,size_t ye){
         const size_t first=size_t(yb)*size_t(w)*4,last=size_t(ye)*size_t(w)*4;
         for(size_t i=first;i<last;i+=4){const size_t base=(i/4)*size_t(frame.channels);
-            for(int c=0;c<4;++c)pixels[i+c]=mapping[c]<0?1.f:frame.pixels->value(base+size_t(mapping[c]));
+            for(int c=0;c<4;++c)pixels[i+c]=mapping[c]<0?1.f:frame.value(base+size_t(mapping[c]));
         }
-        if(alpha)for(size_t i=first;i<last;i+=4)if(pixels[i+3]>0)for(int c=0;c<3;++c)pixels[i+c]/=pixels[i+3];
+        if(alpha&&!frame.raster)for(size_t i=first;i<last;i+=4)if(pixels[i+3]>0)for(int c=0;c<3;++c)pixels[i+c]/=pixels[i+3];
     });
     // 阶段二：OCIO 输入→曝光→显示。OCIO CPU 处理器是不可变对象，可并发 apply；
     // 每带以独立 PackedImageDesc 指向该带行首，行步长仍按整行宽计算。
@@ -197,7 +200,10 @@ QImage imageFor(const Frame& frame,const Layer& layer,const QString& component,i
                 for(int c=0;c<3;++c){
                     float v=pixels[at+c];
                     if(mode==3)v=(v-minimum)/denominator;
-                    else if(encode)v=srgb(v*gain);
+                    else if(encode){
+                        if(!frame.raster)v=srgb(v*gain);
+                        else if(gain!=1.f)v=srgb(linearFromSrgb(v)*gain);
+                    }
                     rgb[c]=v;
                 }
                 if(!std::isfinite(rgb[0])||!std::isfinite(rgb[1])||!std::isfinite(rgb[2])){rgb[0]=rgb[2]=1;rgb[1]=0;}
@@ -291,12 +297,12 @@ void Viewer::startRecording(){
     if(!log.open(QIODevice::WriteOnly|QIODevice::Text|QIODevice::NewOnly)){
         error="无法开始记录日志："+log.errorString();return;
     }
-    logging=true;nextLogFlush_=Clock::now();
+    logging=true;engine.setDiagnostics(true);nextLogFlush_=Clock::now();
     event("session.start",{{"gpuEnabled",gpuEnabled_},{"gpuModes","0,2"},{"readyMeaning","CPU image ready or GPU commands recorded, not monitor presentation"},{"decodeLimit",engine.decodeLimit()},{"gpuTextureBudgetMiB",1024},
         {"foregroundWorkerEnabled",engine.foregroundWorkerEnabled()},{"pipeline",jsonVariant(engine.statistics())},
         {"texturePoolEnabled",qEnvironmentVariableIntValue("OWLSIGHT_DISABLE_TEXTURE_POOL")==0},
         {"asyncUploadEnabled",qEnvironmentVariableIntValue("OWLSIGHT_DISABLE_UPLOAD_PREPARE")==0},
-        {"uploadTicketBudgetMiB",256},{"uploadTicketLimit",3},{"performanceStage","R1+foreground-worker+prefetch-memory-candidate"},
+        {"uploadTicketBudgetMiB",256},{"uploadTicketLimit",3},{"performanceStage","first-frame+shared-headers+chunk-budget"},
         {"recordingTrigger","user-button"},{"timeOrigin","application start"},{"counterOrigin","application start; recording may start later"},
         {"targetIndex",index},{"targetLayer",selected},{"frameCount",int(sequence.files.size())},
         {"operationId",QVariant::fromValue(operationId_)},{"operationKind",operationKind_},
@@ -310,7 +316,7 @@ void Viewer::startRecording(){
 void Viewer::stopRecording(const QString& reason){
     if(!logging)return;
     event("session.end",{{"reason",reason}});
-    const bool saved=log.flush();log.close();logging=false;
+    const bool saved=log.flush();log.close();logging=false;engine.setDiagnostics(false);
     status=saved?"日志已保存。":"日志写入失败，请检查磁盘空间及目录权限。";
     if(!saved)error=status;
 }
@@ -365,7 +371,7 @@ size_t Viewer::prefetchDisplayReserve() const {
     if(!pixels)return renderWorkingBytes_;
     const size_t count=size_t(pixels->width)*pixels->height;
     if(!gpuEligible())return std::max(renderWorkingBytes_,count*20); // float RGBA + QImage RGBA8
-    const size_t upload=count*4*(pixels->half?2:4);
+    const size_t upload=count*4*pixels->sampleBytes();
     // Up to three immutable tickets (256 MiB total), plus one accepted upload.
     // QRhi/driver allocations remain estimates; this is not a GPU memory cap.
     return renderWorkingBytes_+std::min(size_t(256*MiB),upload*3)+upload;
@@ -442,8 +448,11 @@ void Viewer::gpuUnavailable(const QString& reason){
 }
 void Viewer::gpuSubmitted(quint64 serial,quint64 gen,const QString& id,const QVariantMap& timing){
     const bool current=gpuEligible()&&gpuFrame_&&serial==gpuFrame_->serial&&gen==generation&&id==displayKey(index,selected);
-    auto record=timing;record["serial"]=QVariant::fromValue(serial);record["accepted"]=current;
-    event("gpu.submit",record);
+    if(logging){
+        auto record=timing;record["serial"]=QVariant::fromValue(serial);record["accepted"]=current;
+        if(current)record["requestToSubmitMs"]=elapsed(gpuRequested_);
+        event("gpu.submit",record);
+    }
     if(!current)return;
     accepted(gpuFrame_->pixels);
     shownKey=id;shownInfo=gpuFrame_->info;source="gpu://frame/"+QString::number(serial);
@@ -455,6 +464,8 @@ void Viewer::gpuSubmitted(quint64 serial,quint64 gen,const QString& id,const QVa
 void Viewer::open(const QUrl&url){
     auto path=url.isLocalFile()?url.toLocalFile():url.toString();
     if(path.isEmpty())return;
+    playAfterScan_=restartAfterScan_=false;stepsAfterScan_=0;
+    sequence.scanPending=false;
     beginOperation("open");shownIndex_=shownLayer_=-1;visiblePixels_.reset();gpuPrepared_.clear();scheduleDirty_=true;lastInput_=Clock::now();
     epoch=engine.reset();++generation;++document;failed.clear();opening=true;playing=false;grid=false;error.clear();stateDirty_=true;
     gpuFrame_.reset();gpuActive_=false;source.clear();emit gpuFrameChanged();emit imageSourceChanged();
@@ -464,9 +475,10 @@ void Viewer::request(int frame,int layer,bool thumb,bool priority){
     auto id=key(frame,layer,thumb);if(id.empty()||failed.count(id))return;
     // ctx 是「层身份」：不含帧号，供引擎按「当前层 vs 其他层」做距离感知淘汰。
     const std::string ctx=std::to_string(document)+"|"+layers[layer].id+"|"+std::to_string(divisor)+(thumb?"|tile":"");
-    const Json snapshot={{"generation",generation},{"document",document},{"frame",sequence.numbers[frame]},{"layer",layer},
+    Json requestData={{"file",sequence.files[frame]},{"view",layers[layer].request(utf(component))},{"divisor",divisor},{"maxEdge",thumb?300:0}};
+    if(logging)requestData["taskSnapshot"]={{"generation",generation},{"document",document},{"frame",sequence.numbers[frame]},{"layer",layer},
         {"divisor",divisor},{"mode",mode},{"component",utf(component)},{"thumbnail",thumb},{"fps",fps},{"playing",playing}};
-    engine.request(id,{{"file",sequence.files[frame]},{"view",layers[layer].request(utf(component))},{"divisor",divisor},{"maxEdge",thumb?300:0},{"taskSnapshot",snapshot}},epoch,priority,frame,ctx);
+    engine.request(id,requestData,epoch,priority,frame,ctx);
 }
 void Viewer::render(const std::shared_ptr<Frame>&frame,int layer,bool thumb,const std::string&id){
     const auto& originalPart=frame->metadata.at("sourceParts").at(layers[layer].part);
@@ -482,7 +494,7 @@ void Viewer::render(const std::shared_ptr<Frame>&frame,int layer,bool thumb,cons
         packet->gain=std::exp2(float(exposure));
         packet->info=qs(l.label)+" · "+component+"   "+originalSize;
         if(sequence.files.size()>1)packet->info+="   帧 "+QString::number(sequence.numbers[index]);
-        gpuFrame_=std::move(packet);gpuActive_=true;stateDirty_=true;
+        gpuRequested_=Clock::now();gpuFrame_=std::move(packet);gpuActive_=true;stateDirty_=true;
         event("gpu.request",{{"frame",sequence.numbers[index]},{"layer",layer},{"serial",QVariant::fromValue(gpuSerial_)}});
         emit gpuFrameChanged();emit changed();return;
     }
@@ -502,7 +514,29 @@ void Viewer::tick(){
     for(auto& done:engine.take()){
         if(done.epoch!=epoch)continue;
         nextSchedule_=Clock::now();
-        if(done.frame){
+        if(done.scanned){
+            if(!sequence.scanPending||sequence.files.size()!=1||sequence.files.front()!=done.key)continue;
+            auto& found=done.sequence;
+            sequence.scanPending=false;
+            if(!found.warning.empty()){sequence.warning=found.warning;status=qs(found.warning);}
+            const bool attach=found.files.size()>1&&found.index<found.files.size()&&found.files[found.index]==done.key;
+            if(attach){
+                sequence=std::move(found);
+                index=int(sequence.index);
+                if(shownIndex_>=0)shownIndex_=index;
+                engine.attachSequence(epoch,document,index,int(sequence.files.size()));
+                fastDirty_=true;
+            }
+            if(logging)event("open.sequence",{{"scanMs",done.discoveryMs},{"frames",int(sequence.files.size())},
+                {"index",index},{"attached",attach},{"warning",qs(sequence.warning)}});
+            const bool resume=playAfterScan_&&!grid&&attach&&error.isEmpty();
+            const int target=restartAfterScan_?0:std::clamp(index+stepsAfterScan_,0,int(sequence.files.size())-1);
+            playAfterScan_=restartAfterScan_=false;stepsAfterScan_=0;
+            if(attach&&!grid&&target!=index)command("seek",target);
+            if(resume)command("play");
+            dirty=true;continue;
+        }
+        if(logging&&done.frame){
             QVariantMap timing{{"key",qs(done.key)},{"jobId",QVariant::fromValue(done.jobId)},{"foregroundAtStart",done.foreground},{"guiWaitMs",elapsed(done.finished)},{"workerStartMs",std::chrono::duration<double,std::milli>(done.started-sessionStart_).count()},{"workerEndMs",std::chrono::duration<double,std::milli>(done.finished-sessionStart_).count()},{"queueWaitMs",done.queueMs},{"decodeAndPackMs",done.decodeMs},
                 {"width",done.frame->width},{"height",done.frame->height},{"half",done.frame->half},
                 {"cacheBytes",QVariant::fromValue(qulonglong(engine.cacheBytes()))}};
@@ -511,7 +545,7 @@ void Viewer::tick(){
             timing["dispatch"]=jsonVariant(done.dispatchSnapshot);
             event("decode.ready",timing);
         }
-        if(done.cancelledBeforeDecode)event("decode.cancelled",{{"jobId",QVariant::fromValue(done.jobId)},{"key",qs(done.key)},
+        if(logging&&done.cancelledBeforeDecode)event("decode.cancelled",{{"jobId",QVariant::fromValue(done.jobId)},{"key",qs(done.key)},
             {"stage","before-decode"},{"dispatch",jsonVariant(done.dispatchSnapshot)},{"queueWaitMs",done.queueMs}});
         if(!done.error.empty()){
             failed.insert(done.key);if(done.opened){opening=false;error=qs(done.error);}else if(done.key==key(index,selected)){error=qs(done.error);playing=false;}
@@ -521,8 +555,10 @@ void Viewer::tick(){
         if(done.opened){
             opening=false;sequence=std::move(done.sequence);index=int(sequence.index);layers=owl::desktop::layers(done.frame->metadata.at("sourceParts"));selected=0;divisor=defaultDivisor;component="RGBA";
             source.clear();emit imageSourceChanged();emit changedFast();shownKey.clear();store->clear();thumbs.fill(QString(),int(layers.size()));title=QFileInfo(qs(sequence.files[index])).fileName();status=qs(sequence.warning);
-            if(layers.empty())error="EXR 中没有可显示的通道。";
-            event("open.header",{{"layers",int(layers.size())},{"frames",int(sequence.files.size())}});dirty=true;
+            if(layers.empty())error="图像中没有可显示的通道。";
+            if(logging)event("open.header",{{"layers",int(layers.size())},{"frames",int(sequence.files.size())},
+                {"discoveryMs",done.discoveryMs},{"scanPending",sequence.scanPending}});
+            dirty=true;
             // schedule() submits the first visible frame before any prefetch.
             nextSchedule_=Clock::now();
         }
@@ -598,7 +634,7 @@ void Viewer::tick(){
             }
             schedule();
         }
-        if(now>=nextStats_){
+        if(logging&&now>=nextStats_){
             auto stats=jsonVariant(engine.statistics()).toMap();
             stats["continuousAhead"]=continuousAhead_;stats["targetIndex"]=index;stats["displayedIndex"]=shownIndex_;
             stats["targetLayer"]=selected;stats["displayedLayer"]=shownLayer_;stats["noOpInputs"]=QVariant::fromValue(noOpInputs_);
@@ -621,6 +657,17 @@ void Viewer::saveSettings(){
 }
 void Viewer::command(const QString&name,const QVariant&value){
     event("command",{{"name",name},{"value",value}});
+    // The time bar appears only after discovery. Preserve keyboard intent while
+    // the requested file is already visible but its sequence is still pending.
+    if(!opening&&sequence.scanPending){
+        if(name=="play"){playAfterScan_=!playAfterScan_;return;}
+        if(name=="restart"){restartAfterScan_=playAfterScan_=true;stepsAfterScan_=0;return;}
+        if(name=="step"){
+            stepsAfterScan_=std::clamp(stepsAfterScan_+std::clamp(value.toInt(),-20000,20000),-20000,20000);
+            playAfterScan_=restartAfterScan_=false;return;
+        }
+        if(name=="grid"){playAfterScan_=restartAfterScan_=false;stepsAfterScan_=0;}
+    }
     if(name=="clearError")error.clear();
     else if(name=="copyError")QGuiApplication::clipboard()->setText(error);
     else if(name=="play"){

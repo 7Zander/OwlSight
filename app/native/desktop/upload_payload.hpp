@@ -17,7 +17,7 @@ struct UploadTicket {
     QString key,error;
     uint64_t generation=0;
     int width=0,height=0,storageChannels=0;
-    bool half=false;
+    bool half=false,unorm8=false;
     quint32 stride=0;
     QByteArray data;
     double prepareMs=0,layoutMs=0,queueMs=0;

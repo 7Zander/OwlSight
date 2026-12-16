@@ -12,7 +12,7 @@ set(ZLIB_USE_STATIC_LIBS ON)
 find_package(ZLIB REQUIRED)
 find_package(OpenColorIO 2.5.1 EXACT CONFIG REQUIRED)
 option(OWLSIGHT_ENABLE_SMOKE_DRIVER "Include the developer-only smoke driver" OFF)
-qt_add_executable(OwlSight WIN32 main.cpp update_manager.cpp update_manager.hpp viewer.cpp viewer.hpp core.cpp core.hpp prefetch_budget.cpp prefetch_budget.hpp gpu_canvas.cpp gpu_canvas.hpp gpu_frame.hpp upload_payload.cpp upload_payload.hpp
+qt_add_executable(OwlSight WIN32 main.cpp update_manager.cpp update_manager.hpp viewer.cpp viewer.hpp core.cpp core.hpp raster.cpp prefetch_budget.cpp prefetch_budget.hpp gpu_canvas.cpp gpu_canvas.hpp gpu_frame.hpp upload_payload.cpp upload_payload.hpp
  ../cpp/color/main.cpp)
 if(OWLSIGHT_ENABLE_SMOKE_DRIVER)
  target_sources(OwlSight PRIVATE diagnostics/smoke_driver.cpp)
@@ -31,7 +31,7 @@ qt_add_shaders(OwlSight "preview_shaders" PREFIX "/gpu" BASE shaders GLSL "330,3
 
 set(OWLSIGHT_ICON_ICO "${CMAKE_CURRENT_SOURCE_DIR}/../../resources/owlsight.ico")
 set(OWLSIGHT_RESOURCE_NAME "OwlSight")
-set(OWLSIGHT_RESOURCE_DESCRIPTION "OwlSight EXR viewer")
+set(OWLSIGHT_RESOURCE_DESCRIPTION "OwlSight image sequence viewer")
 configure_file(windows-resource.rc.in "${CMAKE_CURRENT_BINARY_DIR}/OwlSight.rc" @ONLY)
 target_sources(OwlSight PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/OwlSight.rc")
 add_executable(OwlSightUpdater WIN32 updater/launcher.c)

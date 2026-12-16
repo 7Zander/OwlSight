@@ -16,9 +16,9 @@ size_t UploadPreparer::cost(const UploadRequest& request){
     if(p.width<=0||p.height<=0||p.width>16384||p.height>16384||p.channels<1||p.channels>4||
        (request.storageChannels!=1&&request.storageChannels!=4)||request.storageChannels<p.channels)
         throw std::runtime_error("上传图像布局无效。");
-    const size_t sample=p.half?2:4,count=size_t(p.width)*size_t(p.height);
+    const size_t sample=p.sampleBytes(),count=size_t(p.width)*size_t(p.height);
     const size_t bytes=count*size_t(request.storageChannels)*sample;
-    if(!p.data()||p.bytes()!=count*size_t(p.channels)*sample||bytes>Budget||bytes>size_t(std::numeric_limits<qsizetype>::max()))
+    if((p.unorm8&&p.channels!=4)||!p.data()||p.bytes()!=count*size_t(p.channels)*sample||bytes>Budget||bytes>size_t(std::numeric_limits<qsizetype>::max()))
         throw std::runtime_error("上传载荷超过 256 MiB 上限或像素大小无效，已返回 CPU 显示。");
     return bytes;
 }
@@ -27,8 +27,8 @@ std::shared_ptr<UploadTicket> UploadPreparer::prepare(const UploadRequest& reque
     auto ticket=std::make_shared<UploadTicket>();ticket->key=request.key;ticket->generation=request.generation;ticket->storageChannels=request.storageChannels;
     try{
         const size_t bytes=cost(request);
-        const auto& p=*request.pixels;const size_t sample=p.half?2:4;
-        ticket->width=p.width;ticket->height=p.height;ticket->half=p.half;ticket->storageChannels=request.storageChannels;
+        const auto& p=*request.pixels;const size_t sample=p.sampleBytes();
+        ticket->width=p.width;ticket->height=p.height;ticket->half=p.half;ticket->unorm8=p.unorm8;ticket->storageChannels=request.storageChannels;
         ticket->stride=quint32(size_t(p.width)*request.storageChannels*sample);
         if(p.channels==request.storageChannels){
             ticket->data=QByteArray(static_cast<const char*>(p.data()),qsizetype(bytes));

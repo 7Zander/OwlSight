@@ -76,6 +76,9 @@ private:
     owl::Clock::time_point nextFrame=owl::Clock::now();
     owl::Clock::time_point nextSchedule_=owl::Clock::now(),lastInput_=owl::Clock::now(),nextStats_=owl::Clock::now(),sessionStart_=owl::Clock::now();
     bool scheduleDirty_=true,handoff_=false;
+    bool playAfterScan_=false,restartAfterScan_=false;
+    int stepsAfterScan_=0;
+    owl::Clock::time_point gpuRequested_=owl::Clock::now();
     int shownIndex_=-1,shownLayer_=-1,continuousAhead_=0;
     size_t frameCost_=64*owl::MiB;
     size_t renderWorkingBytes_=0;

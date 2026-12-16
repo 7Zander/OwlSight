@@ -108,12 +108,12 @@ class CanvasRenderer final:public QQuickRhiItemRenderer {
         const auto ticket=asyncUpload_?preparer_->ready(request.key,request.generation):UploadPreparer::prepare(request);
         if(!ticket){if(!speculative)++waits_;return nullptr;}
         if(!ticket->error.isEmpty()){if(!speculative)fail(ticket->error);return nullptr;}
-        const auto format=ticket->storageChannels==1?(ticket->half?QRhiTexture::R16F:QRhiTexture::R32F):
+        const auto format=ticket->unorm8?QRhiTexture::RGBA8:ticket->storageChannels==1?(ticket->half?QRhiTexture::R16F:QRhiTexture::R32F):
             (ticket->half?QRhiTexture::RGBA16F:QRhiTexture::RGBA32F);
         const QSize size(ticket->width,ticket->height);
         const int limit=device_->resourceLimit(QRhi::TextureSizeMax);
         if(size.width()>limit||size.height()>limit||!device_->isTextureFormatSupported(format)){
-            if(!speculative)fail(QStringLiteral("显卡不支持当前浮点图像布局，已返回 CPU 显示。"));return nullptr;
+            if(!speculative)fail(QStringLiteral("显卡不支持当前图像布局，已返回 CPU 显示。"));return nullptr;
         }
         const size_t cost=size_t(ticket->data.size());
         if(cost>budget_){if(!speculative)fail(QStringLiteral("当前帧超过显存缓存预算，已返回 CPU 显示。"));return nullptr;}
@@ -254,6 +254,7 @@ public:
         values[20]=float(pixels.width);values[21]=float(pixels.height);values[22]=drawing->gain;
         values[24]=std::max(zoom_,.0001f);values[25]=panX_;values[26]=panY_;
         values[28]=drawing->encodeSrgb?1.f:0.f;values[29]=drawing->compositeAlpha?1.f:0.f;
+        values[30]=pixels.raster?1.f:0.f;
         for(int c=0;c<4;++c)values[32+c]=float(drawing->mapping[c]);
         updates->updateDynamicBuffer(uniforms_.get(),0,sizeof(values),values);
         cb->beginPass(renderTarget(),Qt::transparent,{1.f,0},updates);

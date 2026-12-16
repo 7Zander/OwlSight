@@ -1,14 +1,15 @@
 # OwlSight
 
-轻量的 Windows EXR 图像与序列查看器，用于快速检阅各个通道、序列播放和 OpenColorIO 色彩管理。
+轻量的 Windows 图像与序列查看器，用于快速检阅各个通道、序列播放和 OpenColorIO 色彩管理。
 
 ![OwlSight 使用预览](assets/preview.webp)
 
-[下载 v0.2.3](https://github.com/7Zander/OwlSight/releases/tag/v0.2.3) · [问题反馈](https://github.com/7Zander/OwlSight/issues)
+[下载 v0.3.0](https://github.com/7Zander/OwlSight/releases/tag/v0.3.0) · [问题反馈](https://github.com/7Zander/OwlSight/issues)
 
 ## 功能
 
-- EXR 单帧与序列浏览、循环播放、逐帧和拖动定位。
+- EXR、JPG、JPEG 和 PNG 单帧与序列浏览、循环播放、逐帧和拖动定位。
+- 直接打开序列中的一帧时，优先载入该帧，后台识别同目录的序列文件。
 - 浏览大型多图层 EXR 时，按需读取选中的图层和通道。
 - 图层与 RGBA 分量切换、静态通道网格、缩放和平移。
 - 多档预览分辨率、自动或手动缓存。
@@ -17,9 +18,9 @@
 
 ## 使用
 
-运行 `OwlSight-0.2.3-Setup-x64.exe`。默认安装到 `%LocalAppData%/Programs/OwlSight`，也可自定义目录。安装时可勾选 EXR 默认打开方式，并在 Windows 设置中完成确认。
+运行 `OwlSight-0.3.0-Setup-x64.exe`。默认安装到 `%LocalAppData%/Programs/OwlSight`，也可自定义目录。安装时可勾选 EXR 默认打开方式，并在 Windows 设置中完成确认。
 
-打开 EXR 或将文件拖入窗口；右键菜单提供通道、色彩和缓存设置。
+将任意编号帧或序列文件夹拖入窗口，也可以按 Ctrl+O 选择图片。打开 shot.1002.png 后，程序会识别同目录、同前缀和同扩展名的其他帧。扩展名忽略大小写，.jpg 与 .jpeg 分开识别。若有多个序列，直接拖入目标序列中的一帧即可。普通照片建议使用基础 sRGB，透明 PNG 可以单独查看 Alpha。右键菜单提供通道、色彩和缓存设置。
 
 | 按键 | 操作 |
 | --- | --- |
@@ -43,7 +44,7 @@ powershell -ExecutionPolicy Bypass -File app/scripts/prepare-installer-tools.ps1
 powershell -ExecutionPolicy Bypass -File app/scripts/package-native.ps1
 ```
 
-脚本准备固定版本依赖并核对归档摘要。构建产物位于 `build/`，程序包位于 `dist/v0.2.3/build-0040/`。
+脚本准备固定版本依赖并核对归档摘要。构建产物位于 `build/`，程序包位于 `dist/v0.3.0/build-0042/`。
 
 ## 许可
 

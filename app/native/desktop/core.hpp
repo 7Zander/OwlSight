@@ -25,12 +25,25 @@ std::vector<Layer> layers(const Json& parts);
 struct Frame {
     Json metadata;
     std::shared_ptr<const Plane> pixels;
+    // Aliases an immutable, tightly packed QImage. Standard images carry
+    // straight-alpha sRGB samples, independently of EXR's linear planes.
+    std::shared_ptr<const void> raster;
+    bool unorm8=false;
     std::array<int,4> mapping{0,1,2,3};
     int width=0,height=0,channels=0;
     bool half=false;
     size_t decodeWorkingBytes=0;
-    size_t bytes() const { return pixels?pixels->byteSize():0; }
-    const void* data() const { return pixels?pixels->data():nullptr; }
+    size_t sampleBytes() const {return unorm8?1u:(half?2u:4u);}
+    size_t bytes() const {
+        if(raster)return size_t(width)*height*4*sampleBytes();
+        return pixels?pixels->byteSize():0;
+    }
+    const void* data() const {return raster?raster.get():(pixels?pixels->data():nullptr);}
+    float value(size_t i) const {
+        if(!raster)return pixels->value(i);
+        if(unorm8)return static_cast<const uint8_t*>(raster.get())[i]*(1.f/255.f);
+        return static_cast<const float*>(raster.get())[i];
+    }
     std::array<int,4> displayMap(const std::string& component,bool available) const {
         if(!available||component=="RGBA")return mapping;
         const auto at=std::string("RGBA").find(component);
@@ -38,15 +51,17 @@ struct Frame {
         return {mapping[at],mapping[at],mapping[at],-1};
     }
 };
+std::shared_ptr<Frame> decodeRaster(const Json& request,bool png,bool diagnostics);
 struct Sequence {
     std::vector<std::string> files;
     std::vector<long long> numbers;
     size_t index=0;
     long long gaps=0;
     std::string warning;
+    bool scanPending=false;
 };
-Sequence discover(const std::string& path,const std::function<bool()>& current);
-std::shared_ptr<Frame> decode(Preview& decoder,const Json& request);
+Sequence discover(const std::string& path,const std::function<bool()>& current,bool deferNumbered=false);
+std::shared_ptr<Frame> decode(Preview& decoder,const Json& request,bool diagnostics);
 Json colorRequest(const Json& request);
 struct Completion {
     Json taskSnapshot=Json::object();
@@ -55,7 +70,8 @@ struct Completion {
     std::string key,error;
     std::shared_ptr<Frame> frame;
     Sequence sequence;
-    bool opened=false;
+    bool opened=false,scanned=false;
+    double discoveryMs=0;
     uint64_t jobId=0;
     bool foreground=false;
     bool cancelledBeforeDecode=false;
@@ -68,6 +84,8 @@ public:
     ~Engine();
     uint64_t reset();
     void open(const std::string& file,uint64_t epoch);
+    void attachSequence(uint64_t epoch,uint64_t document,int index,int length);
+    void setDiagnostics(bool enabled){diagnostics_=enabled;}
     void request(const std::string& key,const Json& request,uint64_t epoch,bool foreground,int position,const std::string& context);
     std::shared_ptr<Frame> cached(const std::string& key);
     bool has(const std::string& key);
@@ -119,6 +137,9 @@ private:
     int distance(int position) const;
     std::vector<std::thread> workers_;
     std::atomic<uint64_t> epoch_{1};
+    std::atomic<bool> diagnostics_{false};
+    std::string scanAfterRead_,scanPath_;  // one replaceable request per document
+    void scanSequence(std::string path,uint64_t epoch);
     bool stopping_=false;
     size_t budget_=512*MiB,bytes_=0;
     uint64_t use_=0;

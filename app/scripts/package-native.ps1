@@ -56,7 +56,7 @@ Copy-Item -LiteralPath "$SourceRoot/native/desktop/sdk-archives.json" -Destinati
 Copy-Item -LiteralPath "$PublicSourceDirectory/LICENSE" -Destination "$program/LICENSE"
 $notice=[IO.File]::ReadAllText("$PublicSourceDirectory/THIRD_PARTY_NOTICES.md").Replace('app/third_party/','third_party/')
 [IO.File]::WriteAllText("$program/THIRD_PARTY_NOTICES.md",$notice,[Text.UTF8Encoding]::new($false))
-[IO.File]::WriteAllLines("$program/README.md",@("# OwlSight v$($Release.version)",'','Windows EXR 图像与序列查看器。运行 OwlSight.exe；右键菜单提供色彩、缓存和更新设置。','设置与日志位于程序旁 settings/、logs/；升级和普通卸载保留用户文件。','安装时可选择 EXR 默认打开方式，在 Windows 界面确认。','更新下载与旧安装包保存在 %LocalAppData%/OwlSight/，供手动回退。',"对应源码见同版 OwlSight-v$($Release.version)-source.zip。",'许可见 LICENSE 和 THIRD_PARTY_NOTICES.md。'),[Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllLines("$program/README.md",@("# OwlSight v$($Release.version)",'','支持 EXR、JPG、JPEG 和 PNG 图像及序列。打开任意编号帧，按空格播放或暂停，按左右键逐帧查看。','设置与日志位于程序旁 settings/、logs/；升级和普通卸载保留用户文件。','安装时可选择 EXR 默认打开方式，在 Windows 界面确认。','更新下载与旧安装包保存在 %LocalAppData%/OwlSight/，供手动回退。',"对应源码见同版 OwlSight-v$($Release.version)-source.zip。",'许可见 LICENSE 和 THIRD_PARTY_NOTICES.md。'),[Text.UTF8Encoding]::new($false))
 New-Item -ItemType Directory -Path $OutputDirectory|Out-Null
 $sourceZip=Join-Path $OutputDirectory "OwlSight-v$($Release.version)-source.zip"
 if($sourceCommit){

@@ -37,6 +37,7 @@ struct Plane {
     int partIndex = 0, width = 0, height = 0;
     std::vector<std::string> channels;
     bool half = false;
+    std::size_t decodeScratchBytes = 0;
     std::vector<IMATH_NAMESPACE::half> halves;
     std::vector<float> floats;
     ~Plane();
@@ -48,19 +49,20 @@ struct Plane {
     float value(std::size_t index) const;
     void copySample(std::size_t target, const Plane& source, std::size_t index);
 };
-struct PreviewResult { Json metadata; std::shared_ptr<const Plane> pixels; };
+struct PreviewResult { Json metadata; std::shared_ptr<const Plane> pixels; std::size_t workingBytes = 0; };
 class Preview {
 public:
     Preview();
-    PreviewResult result(const Json& request);
+    PreviewResult result(const Json& request, bool diagnostics = true);
     void respond(const Json& request);
 private:
-    std::list<Header> headers_;
+    struct Input;
     std::list<std::shared_ptr<Plane>> planes_;
     std::size_t planeBytes_ = 0;
     double initializationMs_ = 0;
-    Header& header(const std::string& filename, bool& hit);
+    std::shared_ptr<const Header> header(const std::string& filename, bool& hit, std::shared_ptr<Input>& input);
     std::shared_ptr<Plane> read(const std::string& filename, const Header& header,
-        int partIndex, const std::vector<std::string>& names, bool& hit, Json& timing);
+        int partIndex, const std::vector<std::string>& names, bool& hit, Json* timing,
+        std::shared_ptr<Input> input, std::size_t& scratchBytes);
 };
 } // namespace owl

@@ -25,19 +25,30 @@ Json processSample(){
 // The helper supplies a byte-stream adapter; desktop consumes shared results.
 void writeFrame(const Json&,const void*,size_t){throw std::logic_error("Desktop preview requires shared pixels.");}
 namespace desktop {
-std::shared_ptr<Frame> decode(Preview& decoder,const Json& request){
-    auto output=decoder.result(request);
+namespace {
+std::string extension(const std::filesystem::path& path){
+    auto suffix=path.extension().u8string();
+    for(auto& c:suffix)c=char(std::tolower(static_cast<unsigned char>(c)));
+    return suffix;
+}
+bool supported(const std::string& suffix){
+    return suffix==".exr"||suffix==".jpg"||suffix==".jpeg"||suffix==".png";
+}
+}
+std::shared_ptr<Frame> decode(Preview& decoder,const Json& request,bool diagnostics){
+    const auto suffix=extension(std::filesystem::u8path(request.at("file").get_ref<const std::string&>()));
+    if(suffix==".jpg"||suffix==".jpeg"||suffix==".png")return decodeRaster(request,suffix==".png",diagnostics);
+    auto output=decoder.result(request,diagnostics);
     auto frame=std::make_shared<Frame>();frame->metadata=std::move(output.metadata);frame->pixels=std::move(output.pixels);
     if(frame->pixels){
         frame->width=frame->pixels->width;frame->height=frame->pixels->height;
         frame->channels=int(frame->pixels->channels.size());frame->half=frame->pixels->half;
         frame->mapping=frame->metadata.at("channelMap").get<std::array<int,4>>();
-        const auto& diagnostics=frame->metadata.at("diagnostics");
-        frame->decodeWorkingBytes=diagnostics.value("sourcePlaneBytes",frame->bytes())+
-            diagnostics.value("previewCopyBytes",size_t(0))+32*MiB;
+        frame->decodeWorkingBytes=output.workingBytes;
+        if(!diagnostics)return frame;
         frame->metadata["diagnostics"]["rgbaPackMs"]=0;
         frame->metadata["diagnostics"]["rgbaReorderCopyBytes"]=0;
-        frame->metadata["diagnostics"]["liveUniquePixelBytes"]=Plane::liveBytes();
+        frame->metadata["diagnostics"]["liveUniquePixelBytes"]=livePixelBytes();
     }
     return frame;
 }
@@ -83,51 +94,76 @@ std::vector<Layer> layers(const Json& parts){
 namespace {
 struct Pattern{std::string prefix;long long number;size_t width,fieldWidth;};
 bool pattern(const std::string& name,Pattern& out){
-    static const std::regex re("^(.*?)([0-9]+)(\\.exr)$",std::regex::icase),version("(^|[._-])v$",std::regex::icase),negative("(^|[._-])-$");
+    static const std::regex re("^(.*?)([0-9]+)(\\.(?:exr|jpg|jpeg|png))$",std::regex::icase),version("(^|[._-])v$",std::regex::icase),negative("(^|[._-])-$");
     std::smatch m;if(!std::regex_match(name,m,re)||std::regex_search(m[1].str(),version))return false;
     auto prefix=m[1].str(),digits=m[2].str(),field=digits;
     if(std::regex_search(prefix,negative)){prefix.pop_back();field="-"+field;}
     try{auto n=std::stoll(field);if(n>9007199254740991LL||n< -9007199254740991LL)return false;out={prefix,n,digits.size()>1&&digits[0]=='0'?field.size():0,field.size()};return true;}catch(...){return false;}
 }
-bool exr(const std::filesystem::path& p){auto e=p.extension().u8string();for(auto&c:e)c=char(std::tolower(static_cast<unsigned char>(c)));return e==".exr";}
+
 }
-Sequence discover(const std::string& input,const std::function<bool()>& current){
+Sequence discover(const std::string& input,const std::function<bool()>& current,bool deferNumbered){
     namespace fs=std::filesystem;auto target=fs::u8path(input);
-    auto scan=[&](const fs::path& folder){
+    auto scan=[&](const fs::path& folder,const std::string& onlySuffix){
         std::vector<fs::path> files;size_t count=0;auto start=Clock::now();
         for(const auto& entry:fs::directory_iterator(folder)){
             if(!current())throw std::runtime_error("旧文件读取已取消。");
             if(++count>100000||elapsed(start)>5000)throw std::runtime_error("目录过大或读取过慢，请直接打开单帧。");
-            if(entry.is_regular_file()&&exr(entry.path()))files.push_back(entry.path());
-            if(files.size()>20000)throw std::runtime_error("目录中的 EXR 超过 20000 个。");
+            const auto suffix=extension(entry.path());
+            if((onlySuffix.empty()?supported(suffix):suffix==onlySuffix)&&entry.is_regular_file())files.push_back(entry.path());
+            if(files.size()>20000)throw std::runtime_error("目录中的图像超过 20000 个。");
         }return files;
     };
     std::vector<fs::path> candidates;
-    if(fs::is_directory(target)){
-        candidates=scan(target);if(candidates.empty())throw std::runtime_error("此文件夹内没有 EXR 文件。");
+    const auto kind=fs::status(target);
+    if(fs::is_directory(kind)){
+        candidates=scan(target,{});if(candidates.empty())throw std::runtime_error("文件夹中没有 EXR、JPG、JPEG 或 PNG 图像。");
         std::sort(candidates.begin(),candidates.end(),[](const auto&a,const auto&b){int c=StrCmpLogicalW(a.filename().c_str(),b.filename().c_str());return c?c<0:a.filename()<b.filename();});
-        auto it=std::find_if(candidates.begin(),candidates.end(),[](const auto&p){Pattern n;return pattern(p.filename().u8string(),n);});
-        target=it==candidates.end()?candidates[0]:*it;
-    }
-    if(!fs::is_regular_file(target)||!exr(target))throw std::runtime_error("请选择 EXR 文件或序列文件夹。");
+        // Prefer a real sequence over numbered stills in mixed folders. An
+        // existing EXR sequence keeps precedence over exported previews.
+        std::map<std::pair<std::string,std::string>,size_t> counts;
+        std::vector<std::pair<size_t,std::pair<std::string,std::string>>> numbered;
+        for(size_t i=0;i<candidates.size();++i){
+            if(!current())throw std::runtime_error("旧文件读取已取消。");
+            Pattern n;
+            if(!pattern(candidates[i].filename().u8string(),n))continue;
+            auto group=std::make_pair(extension(candidates[i]),n.prefix);
+            ++counts[group];numbered.emplace_back(i,std::move(group));
+        }
+        size_t chosen=0;int best=-1;
+        for(const auto& [i,group]:numbered){
+            const int rank=(counts.at(group)>1?2:0)+(group.first==".exr"?1:0);
+            if(rank>best){best=rank;chosen=i;}
+        }
+        target=candidates[chosen];
+    }else if(!fs::is_regular_file(kind)||!supported(extension(target)))throw std::runtime_error("请选择 EXR、JPG、JPEG、PNG 图像或序列文件夹。");
     Sequence result;result.files={target.u8string()};result.numbers={0};
     Pattern own;if(!pattern(target.filename().u8string(),own))return result;
     result.numbers={own.number};
+    if(deferNumbered&&candidates.empty()){result.scanPending=true;return result;}
     try {
-        if(candidates.empty())candidates=scan(target.parent_path());
+        const auto suffix=extension(target);
+        const bool folderInput=!candidates.empty();
+        if(!folderInput)candidates=scan(target.parent_path(),suffix);
         struct Item{Pattern p;fs::path file;};std::vector<Item> matches;size_t shortest=std::numeric_limits<size_t>::max();
-        for(const auto& file:candidates){Pattern p;if(pattern(file.filename().u8string(),p)&&p.prefix==own.prefix){matches.push_back({p,file});if(!p.width)shortest=std::min(shortest,p.fieldWidth);}}
+        for(const auto& file:candidates){
+            if(!current())throw std::runtime_error("旧文件读取已取消。");
+            if(folderInput&&extension(file)!=suffix)continue;
+            Pattern p;if(pattern(file.filename().u8string(),p)&&p.prefix==own.prefix){matches.push_back({p,file});if(!p.width)shortest=std::min(shortest,p.fieldWidth);}}
         size_t width=own.width;
         if(!width&&shortest>=own.fieldWidth&&std::any_of(matches.begin(),matches.end(),[&](const auto&x){return x.p.width==own.fieldWidth;}))width=own.fieldWidth;
         matches.erase(std::remove_if(matches.begin(),matches.end(),[&](const auto&x){return width?!(x.p.width==width||(!x.p.width&&x.p.fieldWidth==width&&shortest>=width)):x.p.width!=0;}),matches.end());
         std::sort(matches.begin(),matches.end(),[](const auto&a,const auto&b){return a.p.number<b.p.number;});
         if(matches.size()<2)return result;
-        Sequence seq;
+        Sequence seq;bool foundTarget=false;
         for(const auto& item:matches){
             if(!seq.numbers.empty()&&seq.numbers.back()==item.p.number)throw std::runtime_error("发现重复帧号，保留单帧查看。");
-            if(item.file==target)seq.index=seq.files.size();
-            seq.files.push_back(item.file.u8string());seq.numbers.push_back(item.p.number);
+            const bool same=item.p.number==own.number&&
+                CompareStringOrdinal(item.file.filename().c_str(),-1,target.filename().c_str(),-1,TRUE)==CSTR_EQUAL;
+            if(same){seq.index=seq.files.size();foundTarget=true;}
+            seq.files.push_back(same?target.u8string():item.file.u8string());seq.numbers.push_back(item.p.number);
         }
+        if(!foundTarget){result.warning="目录已变化，保留当前单帧。";return result;}
         auto span=seq.numbers.back()-seq.numbers.front()+1;
         if(span>9007199254740991LL)throw std::runtime_error("帧号范围过大，保留单帧查看。");
         seq.gaps=span-static_cast<long long>(seq.files.size());return seq;
@@ -156,12 +192,39 @@ void Engine::cancelQueued(std::deque<Job>::iterator it){
 }
 uint64_t Engine::reset(){
     std::lock_guard lock(mutex_);++epoch_;while(!jobs_.empty())cancelQueued(jobs_.begin());
+    scanAfterRead_.clear();scanPath_.clear();
     done_.clear();transient_.reset();transientKey_.clear();footprints_.clear();prefetchWaitReason_.clear();return epoch_;
 }
 void Engine::open(const std::string& file,uint64_t epoch){
     std::lock_guard lock(mutex_);Job job{"@open",{{"file",file}},epoch,true,0,""};
     job.id=++nextJob_;job.foreground=true;pending_[std::to_string(epoch)+"|@open"]=job.id;
     jobs_.push_front(std::move(job));wake_.notify_all();
+}
+void Engine::scanSequence(std::string path,uint64_t epoch){
+    Completion result;result.epoch=epoch;result.scanned=true;result.key=path;
+    const auto current=[this,epoch]{return epoch_.load()==epoch;};
+    try {
+        if(!current())return;
+        result.sequence=discover(path,current);
+    }catch(const std::exception& e){result.sequence.warning=e.what();}
+    result.discoveryMs=elapsed(result.started);
+    std::lock_guard lock(mutex_);
+    if(current())done_.push_back(std::move(result));
+}
+void Engine::attachSequence(uint64_t epoch,uint64_t document,int index,int length){
+    // Until discovery completes this document has only one file. Keys already
+    // contain its path. Rebase positions without invalidating pixels or layers.
+    std::lock_guard lock(mutex_);
+    if(epoch!=epoch_)return;
+    const auto prefix=std::to_string(document)+"|";
+    if(index!=0){
+        for(auto& [key,item]:cache_)if(item.ctx.rfind(prefix,0)==0)item.pos=index;
+        for(auto& job:jobs_)if(job.epoch==epoch&&!job.open)job.pos=index;
+        for(auto& [id,job]:running_)if(job.epoch==epoch&&!job.open)job.pos=index;
+    }
+    activeLength_=length;activeHead_=index;
+    if(activeShown_>=0)activeShown_=index;
+    wake_.notify_all();
 }
 void Engine::request(const std::string& key,const Json& payload,uint64_t epoch,bool foreground,int position,const std::string& context){
     std::lock_guard lock(mutex_);if(epoch!=epoch_||cache_.count(key)||key==transientKey_)return;
@@ -334,7 +397,7 @@ void Engine::work(bool foregroundOnly,int workerId){
     Preview decoder;
     for(;;){
         Job job;
-        Json dispatch;
+        Json dispatch;bool diagnostics=false;
         {
             std::unique_lock lock(mutex_);
             const auto available=[&]{
@@ -354,12 +417,28 @@ void Engine::work(bool foregroundOnly,int workerId){
             auto it=jobs_.end();
             // Keep the selected iterator: pixel allocations can change the
             // memory forecast between two independent availability checks.
-            wake_.wait(lock,[&]{if(stopping_)return true;it=available();return it!=jobs_.end();});if(stopping_)return;
+            wake_.wait(lock,[&]{
+                if(stopping_)return true;
+                it=available();
+                return it!=jobs_.end()||(workerId==0&&!scanPath_.empty());
+            });
+            if(stopping_)return;
+            // One general worker scans after the first pixel read. Foreground
+            // decodes take priority, and rapid opens replace any pending scan.
+            if(workerId==0&&!scanPath_.empty()&&(it==jobs_.end()||!it->foreground)){
+                std::string path;path.swap(scanPath_);
+                const auto scanEpoch=epoch_.load();
+                lock.unlock();
+                scanSequence(std::move(path),scanEpoch);
+                continue;
+            }
+            diagnostics=diagnostics_.load();
             job=std::move(*it);jobs_.erase(it);job.foregroundWorker=foregroundOnly;
             job.footprint=footprintFor(job);
             if(guardPrefetch(job))reservePrefetchCache(job,job.footprint.outputBytes);
             running_.emplace(job.id,job);
             peakRunning_=std::max(peakRunning_,running_.size());
+            if(diagnostics){
             const auto background=runningBackground();size_t otherContext=0;
             for(const auto& [id,running]:running_)if(id!=job.id&&(running.epoch!=job.epoch||running.ctx!=job.ctx))++otherContext;
             dispatch={{"workerId",workerId},{"workerRole",foregroundOnly?"foreground":"general"},{"context",job.ctx},
@@ -367,30 +446,43 @@ void Engine::work(bool foregroundOnly,int workerId){
                 {"foregroundRunningAtStart",running_.size()-background},{"backgroundRunningAtStart",background},
                 {"otherContextRunningAtStart",otherContext},{"decodeEstimateBytes",job.footprint.workingBytes},
                 {"outputEstimateBytes",job.footprint.outputBytes},{"prefetchMemory",prefetchBudget_.statistics()}};
+            }
         }
         Completion value;value.epoch=job.epoch;value.key=job.key;value.opened=job.open;value.jobId=job.id;
         value.dispatchSnapshot=std::move(dispatch);
-        value.taskSnapshot=job.payload.value("taskSnapshot",Json::object());
+        if(diagnostics)value.taskSnapshot=job.payload.value("taskSnapshot",Json::object());
         value.foreground=job.foreground;value.queueMs=elapsed(job.queued);value.started=Clock::now();
-        const auto current=[&]{std::lock_guard lock(mutex_);return job.epoch==epoch_&&(!foregroundWorkerEnabled_||!job.foreground||currentTarget(job));};
+        const auto current=[&]{
+            if(job.epoch!=epoch_)return false;
+            if(job.open||!foregroundWorkerEnabled_||!job.foreground)return true;
+            std::lock_guard lock(mutex_);
+            return currentTarget(running_.at(job.id));
+        };
         try{
             if(current()){
                 if(job.open){
-                    value.sequence=discover(job.payload.at("file"),current);
-                    if(current())value.frame=decode(decoder,{{"file",value.sequence.files.at(value.sequence.index)}});
+                    value.sequence=discover(job.payload.at("file"),current,true);
+                    value.discoveryMs=elapsed(value.started);
+                    if(current())value.frame=decode(decoder,{{"file",value.sequence.files.at(value.sequence.index)}},diagnostics);
                     else value.cancelledBeforeDecode=true;
                 }
-                else value.frame=decode(decoder,job.payload);
+                else value.frame=decode(decoder,job.payload,diagnostics);
             }else value.cancelledBeforeDecode=true;
         }catch(const std::exception& error){value.error=error.what();}
         value.finished=Clock::now();value.decodeMs=elapsed(value.started);
         {
-            std::lock_guard lock(mutex_);running_.erase(job.id);
+            std::lock_guard lock(mutex_);
+            job.pos=running_.at(job.id).pos;
+            running_.erase(job.id);
             auto it=pending_.find(std::to_string(job.epoch)+"|"+job.key);
             if(it!=pending_.end()&&it->second==job.id)pending_.erase(it);
             ++completed_;
             if(value.cancelledBeforeDecode)++cancelledBeforeDecode_;
             if(job.epoch==epoch_){
+                if(job.open&&value.frame&&value.sequence.scanPending)
+                    scanAfterRead_=value.sequence.files.front();
+                if(!job.open&&!value.cancelledBeforeDecode&&!scanAfterRead_.empty())
+                    scanPath_.swap(scanAfterRead_);
                 if(value.frame&&!job.open){
                     const auto cost=value.frame->bytes();
                     auto [known,inserted]=footprints_.try_emplace(job.ctx,DecodeFootprint{cost,value.frame->decodeWorkingBytes});

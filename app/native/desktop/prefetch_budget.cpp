@@ -20,11 +20,11 @@ void PrefetchBudget::update(size_t displayReserveBytes){
     if(!valid_)return; // Keep the cache guard, but do not invent a system limit.
     available_=size_t(std::min(memory.ullAvailPhys,memory.ullAvailPageFile));
     reserve_=std::max(size_t(1024*MiB),size_t(memory.ullTotalPhys/8));
-    sampledPixels_=Plane::liveBytes();
+    sampledPixels_=livePixelBytes();
 }
 bool PrefetchBudget::allows(size_t decodeBytes,size_t runningDecodeBytes) const {
     if(!enabled_||!valid_)return true;
-    const size_t live=Plane::liveBytes();
+    const size_t live=livePixelBytes();
     const size_t pixelGrowth=live>sampledPixels_?live-sampledPixels_:0;
     // Free memory already excludes allocated pixels. Reserve complete in-flight
     // estimates conservatively because their unallocated portion is unknown.

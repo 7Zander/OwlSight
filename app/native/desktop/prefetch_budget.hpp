@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "../cpp/preview.hpp"
+#include <atomic>
 
 namespace owl::desktop {
+inline std::atomic<size_t> rasterPixelBytes{0};
+inline size_t livePixelBytes(){
+    return Plane::liveBytes()+rasterPixelBytes.load(std::memory_order_relaxed);
+}
 struct DecodeFootprint {
     size_t outputBytes=64*MiB;
     size_t workingBytes=512*MiB;

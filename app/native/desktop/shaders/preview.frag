@@ -17,6 +17,9 @@ float srgb(float v) {
     if(v>=1.0)return 1.0;
     return v<=0.0031308 ? 12.92*v : 1.055*pow(v,1.0/2.4)-0.055;
 }
+vec3 linearFromSrgb(vec3 v) {
+    return mix(pow(max((v+0.055)/1.055,vec3(0.0)),vec3(2.4)),v/12.92,lessThanEqual(v,vec3(0.04045)));
+}
 void main() {
     float scale=min(p.canvas.x/p.image.x,p.canvas.y/p.image.y)*p.view.x;
     vec2 pos=(uv*p.canvas.xy-p.canvas.xy*0.5-p.view.yz*p.canvas.zw)/(p.image.xy*scale)+0.5;
@@ -28,8 +31,12 @@ void main() {
     vec4 raw=vec4(1.0);
     for(int c=0;c<4;++c){int channel=int(p.channelMap[c]);if(channel>=0)raw[c]=stored[channel];}
     vec3 rgb=raw.rgb;
-    if(p.options.y>0.5&&raw.a>0.0)rgb/=raw.a;
-    if(p.options.x>0.5)rgb=vec3(srgb(rgb.r*p.image.z),srgb(rgb.g*p.image.z),srgb(rgb.b*p.image.z));
+    bool raster=p.options.z>0.5;
+    if(!raster&&p.options.y>0.5&&raw.a>0.0)rgb/=raw.a;
+    if(p.options.x>0.5&&(!raster||p.image.z!=1.0)){
+        if(raster)rgb=linearFromSrgb(rgb);
+        rgb=vec3(srgb(rgb.r*p.image.z),srgb(rgb.g*p.image.z),srgb(rgb.b*p.image.z));
+    }
     if(any(isnan(rgb))||any(isinf(rgb)))rgb=vec3(1.0,0.0,1.0);
     rgb=clamp(rgb,0.0,1.0);
     if(p.options.y>0.5) {
