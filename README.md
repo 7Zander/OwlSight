@@ -4,7 +4,7 @@
 
 ![OwlSight 使用预览](assets/preview.webp)
 
-[下载 v0.3.1](https://github.com/7Zander/OwlSight/releases/tag/v0.3.1) · [问题反馈](https://github.com/7Zander/OwlSight/issues)
+[下载 v0.3.2](https://github.com/7Zander/OwlSight/releases/tag/v0.3.2) · [问题反馈](https://github.com/7Zander/OwlSight/issues)
 
 ## 功能
 
@@ -18,9 +18,9 @@
 
 ## 使用
 
-运行 `OwlSight-0.3.1-Setup-x64.exe`。默认安装到 `%LocalAppData%/Programs/OwlSight`，也可自定义目录。安装时可勾选 EXR 默认打开方式，并在 Windows 设置中完成确认。
+运行 `OwlSight-0.3.2-Setup-x64.exe`。默认安装到 `%LocalAppData%/Programs/OwlSight`，也可自定义目录。安装时可勾选 EXR 默认打开方式，并在 Windows 设置中完成确认。
 
-将任意编号帧或序列文件夹拖入窗口，也可以按 Ctrl+O 选择图片。打开 shot.1002.png 后，程序会识别同目录、同前缀和同扩展名的其他帧。扩展名忽略大小写，.jpg 与 .jpeg 分开识别。若有多个序列，直接拖入目标序列中的一帧即可。普通照片建议使用基础 sRGB，透明 PNG 可以单独查看 Alpha。右键菜单提供通道、色彩和缓存设置。
+将任意编号帧或序列文件夹拖入窗口，也可以按 Ctrl+O 选择图片。打开 shot.1002.png 后，程序会识别同目录、帧号前后内容相同且扩展名一致的其他帧。扩展名忽略大小写，.jpg 与 .jpeg 分开识别。帧号可在文件名的开头、中间或末尾，例如 shot_0001_.png、镜头 (0001).jpg、0001_Beauty.jpeg。除帧号以外的部分保持一致，缺帧会跳过。混合目录中优先 EXR 序列，再按帧数选择。拖入指定的一帧可以选中它所在的序列。普通照片建议使用基础 sRGB，透明 PNG 可以单独查看 Alpha。右键菜单提供通道、色彩和缓存设置。
 
 | 按键 | 操作 |
 | --- | --- |
@@ -44,7 +44,7 @@ powershell -ExecutionPolicy Bypass -File app/scripts/prepare-installer-tools.ps1
 powershell -ExecutionPolicy Bypass -File app/scripts/package-native.ps1
 ```
 
-脚本准备固定版本依赖并核对归档摘要。构建产物位于 `build/`，程序包位于 `dist/v0.3.1/build-0043/`。
+脚本准备固定版本依赖并核对归档摘要。构建产物位于 `build/`，程序包位于 `dist/v0.3.2/build-0044/`。
 
 ## 许可
 

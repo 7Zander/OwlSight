@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <tuple>
+#include <string_view>
+#include <charconv>
 #include <regex>
 #include <system_error>
 #include <set>
@@ -92,13 +95,70 @@ std::vector<Layer> layers(const Json& parts){
     return groups;
 }
 namespace {
-struct Pattern{std::string prefix;long long number;size_t width,fieldWidth;};
-bool pattern(const std::string& name,Pattern& out){
-    static const std::regex re("^(.*?)([0-9]+)(\\.(?:exr|jpg|jpeg|png))$",std::regex::icase),version("(^|[._-])v$",std::regex::icase),negative("(^|[._-])-$");
-    std::smatch m;if(!std::regex_match(name,m,re)||std::regex_search(m[1].str(),version))return false;
-    auto prefix=m[1].str(),digits=m[2].str(),field=digits;
-    if(std::regex_search(prefix,negative)){prefix.pop_back();field="-"+field;}
-    try{auto n=std::stoll(field);if(n>9007199254740991LL||n< -9007199254740991LL)return false;out={prefix,n,digits.size()>1&&digits[0]=='0'?field.size():0,field.size()};return true;}catch(...){return false;}
+struct Field {
+    long long number=0;
+    size_t start=0,end=0,width=0;
+    int confidence=0;
+};
+struct FileName {
+    std::string stem,ext;
+    size_t cursor=0;
+    explicit FileName(const std::filesystem::path& path):stem(path.stem().u8string()),ext(extension(path)){
+        for(char& c:stem)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+    }
+    bool next(Field& field){
+        constexpr auto digits="0123456789";
+        while(cursor<stem.size()){
+            const auto first=stem.find_first_of(digits,cursor);
+            if(first==std::string::npos){cursor=stem.size();return false;}
+            const auto end=std::min(stem.size(),stem.find_first_not_of(digits,first));
+            cursor=end;
+            const std::string_view text(stem);
+            auto before=text.substr(0,first);
+            const auto after=text.substr(end);
+            before=before.substr(0,before.find_last_not_of(" ._-")+1);
+            const auto label=before.substr(before.find_last_not_of("abcdefghijklmnopqrstuvwxyz")+1);
+            if(label=="v"||label=="ver"||label=="version")continue;
+            if((label=="layer"||label=="aov"||label=="pass")&&
+               stem.find_first_of(digits)<first)continue;
+            // An export size (1920x1080) or frame rate must not become a timeline.
+            if((after.size()>1&&after[0]=='x'&&after[1]>='0'&&after[1]<='9')||
+               (first>=2&&stem[first-1]=='x'&&stem[first-2]>='0'&&stem[first-2]<='9')||
+               after.compare(0,3,"fps")==0||after=="k"||after=="p")continue;
+            const bool negative=first&&stem[first-1]=='-'&&
+                (first==1||std::string_view("._-").find(stem[first-2])!=std::string::npos);
+            const auto start=first-size_t(negative);
+            long long n;
+            if(std::from_chars(stem.data()+start,stem.data()+end,n).ec!=std::errc{})continue;
+            if(n>9007199254740991LL||n< -9007199254740991LL)continue;
+            const bool padded=end-first>1&&stem[first]=='0';
+            const bool named=label=="frame"||label=="frm"||label=="f";
+            field={n,start,end,padded?end-start:0,named?2:(end-first>=3?1:0)};
+            return true;
+        }
+        return false;
+    }
+};
+struct Member {size_t file;Field field;};
+
+// Keep padded series apart from independent unpadded variants. At 0999 -> 1000
+// the digits no longer start with zero but still occupy the original width.
+std::map<size_t,std::vector<Member>> splitWidths(const std::vector<Member>& members){
+    std::map<size_t,std::vector<Member>> groups;
+    size_t shortest=std::numeric_limits<size_t>::max();
+    for(const auto& item:members){
+        const auto& f=item.field;
+        if(f.width)groups[f.width].push_back(item);
+        else shortest=std::min(shortest,f.end-f.start);
+    }
+    for(const auto& item:members){
+        const auto& f=item.field;
+        if(f.width)continue;
+        const auto length=f.end-f.start;
+        const size_t width=length==shortest&&groups.count(length)?length:0;
+        groups[width].push_back(item);
+    }
+    return groups;
 }
 
 }
@@ -116,54 +176,76 @@ Sequence discover(const std::string& input,const std::function<bool()>& current,
     };
     std::vector<fs::path> candidates;
     const auto kind=fs::status(target);
-    if(fs::is_directory(kind)){
-        candidates=scan(target,{});if(candidates.empty())throw std::runtime_error("文件夹中没有 EXR、JPG、JPEG 或 PNG 图像。");
-        std::sort(candidates.begin(),candidates.end(),[](const auto&a,const auto&b){int c=StrCmpLogicalW(a.filename().c_str(),b.filename().c_str());return c?c<0:a.filename()<b.filename();});
-        // Prefer a real sequence over numbered stills in mixed folders. An
-        // existing EXR sequence keeps precedence over exported previews.
-        std::map<std::pair<std::string,std::string>,size_t> counts;
-        std::vector<std::pair<size_t,std::pair<std::string,std::string>>> numbered;
+    const bool folder=fs::is_directory(kind);
+    Sequence result;
+    if(folder){
+        candidates=scan(target,{});
+        if(candidates.empty())throw std::runtime_error("文件夹中没有 EXR、JPG、JPEG 或 PNG 图像。");
+        std::sort(candidates.begin(),candidates.end(),[](const auto&a,const auto&b){
+            int c=StrCmpLogicalW(a.filename().c_str(),b.filename().c_str());return c?c<0:a.filename()<b.filename();
+        });
+        target=candidates.front();
+    }else if(!fs::is_regular_file(kind)||!supported(extension(target)))
+        throw std::runtime_error("请选择 EXR、JPG、JPEG、PNG 图像或序列文件夹。");
+    result.files={target.u8string()};result.numbers={0};
+    if(!folder){
+        FileName name(target);Field part;
+        if(!name.next(part))return result;
+        do{result.numbers[0]=part.number;}while(name.next(part));
+        if(deferNumbered){result.scanPending=true;return result;}
+    }
+    try{
+        if(!folder)candidates=scan(target.parent_path(),extension(target));
+        std::vector<FileName> names;
+        names.reserve(candidates.size());
+        size_t selected=candidates.size();
         for(size_t i=0;i<candidates.size();++i){
-            if(!current())throw std::runtime_error("旧文件读取已取消。");
-            Pattern n;
-            if(!pattern(candidates[i].filename().u8string(),n))continue;
-            auto group=std::make_pair(extension(candidates[i]),n.prefix);
-            ++counts[group];numbered.emplace_back(i,std::move(group));
+            names.emplace_back(candidates[i]);
+            if(!folder&&CompareStringOrdinal(candidates[i].filename().c_str(),-1,target.filename().c_str(),-1,TRUE)==CSTR_EQUAL)
+                selected=i;
         }
-        size_t chosen=0;int best=-1;
-        for(const auto& [i,group]:numbered){
-            const int rank=(counts.at(group)>1?2:0)+(group.first==".exr"?1:0);
-            if(rank>best){best=rank;chosen=i;}
+        if(!folder&&selected==candidates.size()){result.warning="目录已变化，保留当前单帧。";return result;}
+
+        // Compare one numeric field at a time. Everything else, including other
+        // numbers and the extension, stays fixed. Discard each pass before the
+        // next one so a directory full of complex names needs only linear space.
+        std::vector<Member> best;
+        std::tuple<bool,size_t,int,size_t,size_t> bestRank{};
+        for(;;){
+            std::map<std::pair<std::string,std::string>,std::vector<Member>> groups;
+            for(size_t i=0;i<names.size();++i){
+                if(!current())throw std::runtime_error("旧文件读取已取消。");
+                auto& name=names[i];Field f;
+                if(name.next(f))groups[{name.stem.substr(0,f.start),name.stem.substr(f.end)+name.ext}].push_back({i,f});
+            }
+            if(groups.empty())break;
+            for(const auto& [key,members]:groups){
+                if(!current())throw std::runtime_error("旧文件读取已取消。");
+                if(members.size()<2)continue;
+                for(auto& [width,items]:splitWidths(members)){
+                    if(items.size()<2)continue;
+                    if(!folder&&std::none_of(items.begin(),items.end(),[&](auto& x){return x.file==selected;}))continue;
+                    std::sort(items.begin(),items.end(),[](auto& a,auto& b){return a.field.number<b.field.number;});
+                    if(std::adjacent_find(items.begin(),items.end(),[](auto& a,auto& b){return a.field.number==b.field.number;})!=items.end()){
+                        if(!folder)result.warning="发现重复帧号，保留单帧查看。";
+                        continue;
+                    }
+                    const auto& first=items.front();
+                    // Preserve EXR priority for mixed folders. Prefer more frames,
+                    // then explicit frame labels and a stable natural order.
+                    auto rank=std::make_tuple(names[first.file].ext==".exr",items.size(),first.field.confidence,
+                                              candidates.size()-first.file,first.field.start);
+                    if(best.empty()||rank>bestRank){bestRank=rank;best=std::move(items);}
+                }
+            }
         }
-        target=candidates[chosen];
-    }else if(!fs::is_regular_file(kind)||!supported(extension(target)))throw std::runtime_error("请选择 EXR、JPG、JPEG、PNG 图像或序列文件夹。");
-    Sequence result;result.files={target.u8string()};result.numbers={0};
-    Pattern own;if(!pattern(target.filename().u8string(),own))return result;
-    result.numbers={own.number};
-    if(deferNumbered&&candidates.empty()){result.scanPending=true;return result;}
-    try {
-        const auto suffix=extension(target);
-        const bool folderInput=!candidates.empty();
-        if(!folderInput)candidates=scan(target.parent_path(),suffix);
-        struct Item{Pattern p;fs::path file;};std::vector<Item> matches;size_t shortest=std::numeric_limits<size_t>::max();
-        for(const auto& file:candidates){
-            if(!current())throw std::runtime_error("旧文件读取已取消。");
-            if(folderInput&&extension(file)!=suffix)continue;
-            Pattern p;if(pattern(file.filename().u8string(),p)&&p.prefix==own.prefix){matches.push_back({p,file});if(!p.width)shortest=std::min(shortest,p.fieldWidth);}}
-        size_t width=own.width;
-        if(!width&&shortest>=own.fieldWidth&&std::any_of(matches.begin(),matches.end(),[&](const auto&x){return x.p.width==own.fieldWidth;}))width=own.fieldWidth;
-        matches.erase(std::remove_if(matches.begin(),matches.end(),[&](const auto&x){return width?!(x.p.width==width||(!x.p.width&&x.p.fieldWidth==width&&shortest>=width)):x.p.width!=0;}),matches.end());
-        std::sort(matches.begin(),matches.end(),[](const auto&a,const auto&b){return a.p.number<b.p.number;});
-        if(matches.size()<2)return result;
-        Sequence seq;bool foundTarget=false;
-        for(const auto& item:matches){
-            if(!seq.numbers.empty()&&seq.numbers.back()==item.p.number)throw std::runtime_error("发现重复帧号，保留单帧查看。");
-            const bool same=item.p.number==own.number&&
-                CompareStringOrdinal(item.file.filename().c_str(),-1,target.filename().c_str(),-1,TRUE)==CSTR_EQUAL;
-            if(same){seq.index=seq.files.size();foundTarget=true;}
-            seq.files.push_back(same?target.u8string():item.file.u8string());seq.numbers.push_back(item.p.number);
+        if(best.empty())return result;
+        Sequence seq;
+        for(const auto& item:best){
+            if(item.file==selected)seq.index=seq.files.size();
+            seq.files.push_back(item.file==selected?target.u8string():candidates[item.file].u8string());
+            seq.numbers.push_back(item.field.number);
         }
-        if(!foundTarget){result.warning="目录已变化，保留当前单帧。";return result;}
         auto span=seq.numbers.back()-seq.numbers.front()+1;
         if(span>9007199254740991LL)throw std::runtime_error("帧号范围过大，保留单帧查看。");
         seq.gaps=span-static_cast<long long>(seq.files.size());return seq;

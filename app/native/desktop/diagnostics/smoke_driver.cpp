@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "smoke_driver.hpp"
+#include "sequence_cases.hpp"
 #include "../viewer.hpp"
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
@@ -46,6 +47,9 @@ int runSmokeDriver(QGuiApplication& application, QQmlApplicationEngine& qml,
         if(f.open(QIODevice::WriteOnly))f.write(QJsonDocument::fromVariant(QVariantMap{{"ok",ok},{"reason",reason},{"stage",stage},{"checks",checks},{"warnings",warnings},{"state",viewer.state()},{"elapsedMs",elapsed.elapsed()}}).toJson());
         application.exit(ok?0:3);
     };
+    const auto sequenceError=checkSequenceDiscovery();
+    if(!sequenceError.isEmpty()){finish(false,sequenceError);return 3;}
+    checks.push_back("Filename grouping, frame order and drop targets");
     auto shot=[&](const QString&name){return window->grabWindow().save(smokeDir+"/"+name+".png");};
     QObject::connect(&smoke,&QTimer::timeout,[&]{
         auto s=viewer.state();
